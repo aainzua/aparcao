@@ -25,4 +25,23 @@ export default [
     ...config,
     files: ['**/*.{ts,tsx,mts,cts}'],
   })),
+  {
+    files: ['packages/parking-sdk/**/*.{ts,tsx,mts,cts}'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: ['react', 'react-native', 'expo'],
+          patterns: [
+            'react/*',
+            'react-native/*',
+            'react-native-*',
+            'expo/*',
+            'expo-*',
+            'node:*',
+          ],
+        },
+      ],
+    },
+  },
 ];

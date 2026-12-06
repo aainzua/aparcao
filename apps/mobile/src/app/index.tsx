@@ -1,3 +1,5 @@
+import { SDK_VERSION } from '@aparcao/parking-sdk';
+import { DemoBanner, colors, radii, spacing } from '@aparcao/ui';
 import { StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -13,15 +15,10 @@ export default function HomeScreen() {
         </View>
       </View>
 
-      <View style={styles.demoBanner} accessibilityRole="text">
-        <Text style={styles.demoBannerTitle}>Entorno demo (Sandbox)</Text>
-        <Text style={styles.demoBannerText}>
-          Simulación: no genera un ticket válido ni autoriza el estacionamiento.
-        </Text>
-      </View>
+      <DemoBanner />
 
       <View style={styles.placeholder}>
-        <Text style={styles.placeholderTitle}>Base móvil lista (S1-01)</Text>
+        <Text style={styles.placeholderTitle}>Base móvil lista (SDK v{SDK_VERSION})</Text>
         <Text style={styles.placeholderSubtitle}>
           El mapa interactivo y el selector de tramos se conectarán al SDK en S1-07.
         </Text>
@@ -33,78 +30,61 @@ export default function HomeScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#f8fafc',
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    gap: 16,
+    backgroundColor: colors.background,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    gap: spacing.lg,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: '#ffffff',
-    borderRadius: 14,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
     borderWidth: 1,
-    borderColor: '#e2e8f0',
+    borderColor: colors.border,
   },
   brand: {
     fontSize: 22,
     fontWeight: '700',
-    color: '#17212b',
+    color: colors.textPrimary,
   },
   brandDot: {
-    color: '#2563eb',
+    color: colors.primary,
   },
   cityBadge: {
-    backgroundColor: '#eff6ff',
+    backgroundColor: colors.primarySoft,
     paddingHorizontal: 10,
     paddingVertical: 5,
-    borderRadius: 999,
+    borderRadius: radii.pill,
   },
   cityText: {
     fontSize: 13,
     fontWeight: '600',
-    color: '#1d4ed8',
-  },
-  demoBanner: {
-    backgroundColor: '#fffbeb',
-    borderWidth: 1,
-    borderColor: '#fde68a',
-    borderRadius: 12,
-    padding: 12,
-    gap: 4,
-  },
-  demoBannerTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#92400e',
-  },
-  demoBannerText: {
-    fontSize: 13,
-    color: '#78350f',
+    color: colors.primaryText,
   },
   placeholder: {
     flex: 1,
-    backgroundColor: '#ffffff',
-    borderRadius: 18,
+    backgroundColor: colors.surface,
+    borderRadius: radii.xl,
     borderWidth: 1,
-    borderColor: '#e2e8f0',
+    borderColor: colors.border,
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 24,
-    gap: 8,
+    padding: spacing.xl,
+    gap: spacing.sm,
   },
   placeholderTitle: {
     fontSize: 17,
     fontWeight: '700',
-    color: '#17212b',
+    color: colors.textPrimary,
     textAlign: 'center',
   },
   placeholderSubtitle: {
     fontSize: 14,
-    color: '#64748b',
+    color: colors.textMuted,
     textAlign: 'center',
   },
 });

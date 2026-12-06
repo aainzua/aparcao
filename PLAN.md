@@ -711,7 +711,7 @@ Medir por proveedor, ciudad y entorno (`demo` / `dev-real` / `prod-real`) sin en
 **Meta:** instalar una app demo *map-first* (fiel a [concepto.svg](./concepto.svg)) que ejecute el SDK localmente con el perfil `sandbox-ops` (tramos discretos, saldo ficticio, reembolso al parar y reconciliación sin idempotencia), sin depender aún del backend .NET ni de APIs externas.
 
 - [x] **S1-01:** inicializar Git, `.gitignore` (excluyendo `.apk` y secretos), reorganizar `research/`, `pnpm` workspace, TypeScript estricto y Expo development build.
-- [ ] **S1-02:** crear paquetes `parking-sdk`, `sdk-react-native`, `parking-providers/sandbox`, `provider-testkit` y `ui`.
+- [x] **S1-02:** crear paquetes `parking-sdk`, `sdk-react-native`, `parking-providers/sandbox`, `provider-testkit` y `ui`.
 - [ ] **S1-03:** escribir ADR-001/002 y los contratos v1 en Zod/TS (`ParkingMapProvider`, `ParkingProvider` con `prepare`/`confirm`, `ParkingFlow`, `TimeStepOption`, `Money`, `ParkingSession`, `PaymentStatus`, `ParkingOutcome`).
 - [ ] **S1-04:** implementar puertos (`Clock`, `OperationStore` SQLite, `SecureTokenStore`, `HttpTransport`), `ProviderRegistry` y `ProviderResolver`.
 - [ ] **S1-05:** implementar `sandbox-ops` con zonas ficticias de Zaragoza, tramos `− / +`, saldo prepago ficticio, `STOP_PREVIEW` con reembolso, plazas libres y multas ficticias.
