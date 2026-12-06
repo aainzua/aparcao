@@ -15,68 +15,115 @@ export interface SecureStoreDriver {
 export type AssertExpoSecureStoreDriverCompatible =
   typeof ExpoSecureStore extends SecureStoreDriver ? true : never;
 
-function encodeSegment(raw: string, label: string): string {
+function encodeUtf16Hex(raw: string, label: string): string {
   if (raw.length === 0) {
     throw new SdkError('VALIDATION_ERROR', `SecureStore ${label} cannot be empty`);
   }
-  let out = '';
-  for (const ch of raw) {
-    if (/^[A-Za-z0-9-]$/.test(ch)) {
-      out += ch;
-    } else {
-      out += `_${ch.codePointAt(0)?.toString(16) ?? '0'}`;
-    }
+  let hex = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    hex += raw.charCodeAt(i).toString(16).padStart(4, '0');
   }
-  return out;
+  return hex;
 }
 
-/** Construye una clave compatible con expo-secure-store ([A-Za-z0-9._-]). */
+/** Construye una clave inyectiva y versionada compatible con expo-secure-store ([A-Za-z0-9._-]). */
 export function buildSecureStoreKey(scope: TokenScope, slot: string): string {
-  const account = encodeSegment(scope.accountId, 'accountId');
-  const provider = encodeSegment(scope.providerId, 'providerId');
-  const safeSlot = encodeSegment(slot, 'slot');
-  return `aparcao.tok.${account}.${provider}.${safeSlot}`;
+  const account = encodeUtf16Hex(scope.accountId, 'accountId');
+  const provider = encodeUtf16Hex(scope.providerId, 'providerId');
+  const safeSlot = encodeUtf16Hex(slot, 'slot');
+  return `aparcao.v1.tok.${account}.${provider}.${safeSlot}`;
 }
 
 function buildScopeIndexKey(scope: TokenScope): string {
-  const account = encodeSegment(scope.accountId, 'accountId');
-  const provider = encodeSegment(scope.providerId, 'providerId');
-  return `aparcao.idx.${account}.${provider}`;
+  const account = encodeUtf16Hex(scope.accountId, 'accountId');
+  const provider = encodeUtf16Hex(scope.providerId, 'providerId');
+  return `aparcao.v1.idx.${account}.${provider}`;
+}
+
+const driverScopeQueues = new WeakMap<
+  SecureStoreDriver,
+  Map<string, Promise<unknown>>
+>();
+
+function getDriverQueueMap(
+  driver: SecureStoreDriver,
+): Map<string, Promise<unknown>> {
+  let map = driverScopeQueues.get(driver);
+  if (!map) {
+    map = new Map<string, Promise<unknown>>();
+    driverScopeQueues.set(driver, map);
+  }
+  return map;
 }
 
 export class ExpoSecureTokenStore implements SecureTokenStore {
   constructor(private readonly driver: SecureStoreDriver) {}
 
   async get(scope: TokenScope, slot: string): Promise<string | null> {
-    return this.driver.getItemAsync(buildSecureStoreKey(scope, slot));
+    const key = buildSecureStoreKey(scope, slot);
+    return this.runSerialized(scope, () => this.driver.getItemAsync(key));
   }
 
   async set(scope: TokenScope, slot: string, value: string): Promise<void> {
     const key = buildSecureStoreKey(scope, slot);
-    await this.driver.setItemAsync(key, value);
+    await this.runSerialized(scope, async () => {
+      const slots = await this.readIndex(scope);
+      const alreadyIndexed = slots.includes(slot);
+      if (!alreadyIndexed) {
+        const nextSlots = [...slots, slot];
+        await this.writeIndex(scope, nextSlots);
+      }
 
-    const slots = await this.readIndex(scope);
-    if (!slots.includes(slot)) {
-      slots.push(slot);
-      await this.writeIndex(scope, slots);
-    }
+      try {
+        await this.driver.setItemAsync(key, value);
+      } catch (error) {
+        if (!alreadyIndexed) {
+          await this.writeIndex(scope, slots).catch(() => undefined);
+        }
+        throw error;
+      }
+    });
   }
 
   async delete(scope: TokenScope, slot: string): Promise<void> {
-    await this.driver.deleteItemAsync(buildSecureStoreKey(scope, slot));
-    const slots = await this.readIndex(scope);
-    const remaining = slots.filter((item) => item !== slot);
-    if (remaining.length !== slots.length) {
-      await this.writeIndex(scope, remaining);
-    }
+    const key = buildSecureStoreKey(scope, slot);
+    await this.runSerialized(scope, async () => {
+      await this.driver.deleteItemAsync(key);
+      const slots = await this.readIndex(scope);
+      const remaining = slots.filter((item) => item !== slot);
+      if (remaining.length !== slots.length) {
+        await this.writeIndex(scope, remaining);
+      }
+    });
   }
 
   async clearScope(scope: TokenScope): Promise<void> {
-    const slots = await this.readIndex(scope);
-    for (const slot of slots) {
-      await this.driver.deleteItemAsync(buildSecureStoreKey(scope, slot));
-    }
-    await this.driver.deleteItemAsync(buildScopeIndexKey(scope));
+    await this.runSerialized(scope, async () => {
+      const slots = await this.readIndex(scope);
+      for (const slot of slots) {
+        await this.driver.deleteItemAsync(buildSecureStoreKey(scope, slot));
+      }
+      await this.driver.deleteItemAsync(buildScopeIndexKey(scope));
+    });
+  }
+
+  private runSerialized<T>(scope: TokenScope, task: () => Promise<T>): Promise<T> {
+    const scopeId = buildScopeIndexKey(scope);
+    const queues = getDriverQueueMap(this.driver);
+    const previous = queues.get(scopeId) ?? Promise.resolve();
+
+    const current = previous.then(task, task);
+    const tail = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    queues.set(scopeId, tail);
+
+    return current.finally(() => {
+      if (queues.get(scopeId) === tail) {
+        queues.delete(scopeId);
+      }
+    });
   }
 
   private async readIndex(scope: TokenScope): Promise<string[]> {
@@ -84,15 +131,22 @@ export class ExpoSecureTokenStore implements SecureTokenStore {
     if (raw === null) {
       return [];
     }
+    let parsed: unknown;
     try {
-      const parsed: unknown = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return parsed.filter((item): item is string => typeof item === 'string');
-      }
-      return [];
+      parsed = JSON.parse(raw);
     } catch {
-      return [];
+      throw new SdkError(
+        'VALIDATION_ERROR',
+        'Corrupted SecureStore slot index JSON for scope',
+      );
     }
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
+      throw new SdkError(
+        'VALIDATION_ERROR',
+        'Invalid SecureStore slot index format for scope',
+      );
+    }
+    return [...parsed];
   }
 
   private async writeIndex(scope: TokenScope, slots: string[]): Promise<void> {

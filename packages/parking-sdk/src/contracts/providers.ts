@@ -58,7 +58,11 @@ export const providerBindingSchema = z.object({
   newSessionsEnabled: z.boolean(),
   extensionsEnabled: z.boolean(),
   queriesEnabled: z.boolean(),
-  minimumSdkVersion: z.string().min(1),
+  minimumSdkVersion: z
+    .string()
+    .regex(
+      /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
+    ),
   validFrom: isoDateTimeSchema,
   validUntil: isoDateTimeSchema.optional(),
 });

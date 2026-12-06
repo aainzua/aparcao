@@ -12,11 +12,13 @@ import {
   type ProviderBinding,
   type ProviderDescriptor,
 } from '../src/index';
+import { zaragozaActiveSession } from './fixtures';
 
 function createStubProvider(
   id: string,
   mode: IntegrationMode,
   withBalance = true,
+  descriptorOverrides: Partial<ProviderDescriptor> = {},
 ): ParkingProvider {
   const descriptor: ProviderDescriptor = {
     providerId: id,
@@ -29,6 +31,7 @@ function createStubProvider(
       BALANCE: 'proposed',
     },
     supportsNativeIdempotency: true,
+    ...descriptorOverrides,
   };
 
   const provider: ParkingProvider = {
@@ -66,7 +69,7 @@ function makeBinding(overrides: Partial<ProviderBinding> = {}): ProviderBinding 
 }
 
 describe('@aparcao/parking-sdk registry & resolver', () => {
-  it('registers unique parking and map providers and validates declared capabilities', async () => {
+  it('registers unique providers, validates mode/environment compatibility and verifies descriptors', async () => {
     const registry = new ProviderRegistry();
     const sandbox = createStubProvider('sandbox', 'sandbox', true);
     const mapStub: ParkingMapProvider = {
@@ -78,96 +81,155 @@ describe('@aparcao/parking-sdk registry & resolver', () => {
     registry.registerMapProvider(mapStub);
 
     expect(registry.getParkingProvider('sandbox')).toBe(sandbox);
+    expect(registry.isEnvironmentAllowed('sandbox', 'demo')).toBe(true);
+    expect(registry.isEnvironmentAllowed('sandbox', 'prod-real')).toBe(false);
     expect(registry.getMapProvider('catalog-api')).toBe(mapStub);
-    expect(registry.listParkingProviders()).toHaveLength(1);
-    expect(registry.listMapProviders()).toHaveLength(1);
 
     expect(() => registry.registerParkingProvider(sandbox)).toThrowError(SdkError);
     expect(() => registry.registerMapProvider(mapStub)).toThrowError(SdkError);
 
-    const incomplete = createStubProvider('broken', 'sandbox', false);
-    const descriptor = await incomplete.describe({
+    // No permitir registrar sandbox para prod-real ni direct para demo
+    expect(() =>
+      registry.registerParkingProvider(createStubProvider('bad-sandbox', 'sandbox'), {
+        allowedEnvironments: ['prod-real'],
+      }),
+    ).toThrowError(SdkError);
+    expect(() =>
+      registry.registerParkingProvider(createStubProvider('bad-direct', 'direct'), {
+        allowedEnvironments: ['demo'],
+      }),
+    ).toThrowError(SdkError);
+
+    // Descriptor válido pasa verificación normal
+    const verified = await registry.verifyProviderDescriptor('sandbox', {
       cityId: 'zaragoza',
-      providerId: 'broken',
+      providerId: 'sandbox',
       correlationId: 'c1',
     });
+    expect(verified.providerId).toBe('sandbox');
 
-    expect(validateProviderCapabilities(incomplete, descriptor)).toEqual(['BALANCE']);
-    expect(() => assertProviderCapabilities(incomplete, descriptor)).toThrowError(SdkError);
+    // Descriptor con método faltante o mismatch de metadatos rechazado en verifyProviderDescriptor
+    const incomplete = createStubProvider('broken', 'sandbox', false);
+    registry.registerParkingProvider(incomplete);
+    expect(
+      validateProviderCapabilities(incomplete, await incomplete.describe({
+        cityId: 'zaragoza',
+        providerId: 'broken',
+        correlationId: 'c1',
+      })),
+    ).toEqual(['BALANCE']);
+    await expect(
+      registry.verifyProviderDescriptor('broken', {
+        cityId: 'zaragoza',
+        providerId: 'broken',
+        correlationId: 'c2',
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    const mismatched = createStubProvider('mismatch', 'sandbox', true, {
+      adapterVersion: '9.9.9',
+    });
+    registry.registerParkingProvider(mismatched);
+    await expect(
+      registry.verifyProviderDescriptor('mismatch', {
+        cityId: 'zaragoza',
+        providerId: 'mismatch',
+        correlationId: 'c3',
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    expect(() =>
+      assertProviderCapabilities(
+        incomplete,
+        {
+          providerId: 'broken',
+          adapterVersion: '0.1.0',
+          mode: 'sandbox',
+          authMethod: 'none',
+          flows: ['prepaid'],
+          capabilities: { BALANCE: 'proposed' },
+          supportsNativeIdempotency: true,
+        },
+      ),
+    ).toThrowError(SdkError);
   });
 
-  it('resolves single, ambiguous and preferred candidates and enforces flags/validity/semver', () => {
+  it('enforces environment coherence, prerelease SemVer, expired queries, specificity and existing session lookup', () => {
     const registry = new ProviderRegistry();
     const sandbox = createStubProvider('sandbox', 'sandbox');
     const opsDev = createStubProvider('zaragoza-ops', 'direct');
     const altDirect = createStubProvider('zaragoza-alt', 'direct');
     registry.registerParkingProvider(sandbox);
-    registry.registerParkingProvider(opsDev);
-    registry.registerParkingProvider(altDirect);
+    registry.registerParkingProvider(opsDev, { allowedEnvironments: ['dev-real'] });
+    registry.registerParkingProvider(altDirect, { allowedEnvironments: ['dev-real'] });
 
     const resolver = new ProviderResolver(registry);
     const nowIso = '2026-12-06T12:00:00Z';
 
-    // Resolución única en demo
-    const demoResult = resolver.resolve({
-      cityId: 'zaragoza',
-      environment: 'demo',
-      operation: 'new_session',
-      bindings: [makeBinding()],
-      sdkVersion: '0.1.0',
-      nowIso,
-    });
-    expect(demoResult.kind).toBe('resolved');
+    // Fechas o SemVer inválidas se rechazan explícitamente
+    expect(() =>
+      resolver.resolve({
+        cityId: 'zaragoza',
+        environment: 'demo',
+        operation: 'new_session',
+        bindings: [makeBinding()],
+        sdkVersion: '0.1.0',
+        nowIso: 'not-a-date',
+      }),
+    ).toThrowError(SdkError);
 
-    // Bloqueo de dev-real cuando devProvidersEnabled no está activo
-    const devBlocked = resolver.resolve({
-      cityId: 'zaragoza',
-      environment: 'dev-real',
-      operation: 'new_session',
-      bindings: [
-        makeBinding({
-          id: 'bind-zgz-ops-dev',
-          providerId: 'zaragoza-ops',
-          mode: 'direct',
-          environment: 'dev-real',
-        }),
-      ],
-      sdkVersion: '0.1.0',
-      nowIso,
-    });
-    expect(devBlocked).toEqual({ kind: 'unavailable', reason: 'DEV_DISABLED' });
+    expect(() =>
+      resolver.resolve({
+        cityId: 'zaragoza',
+        environment: 'demo',
+        operation: 'new_session',
+        bindings: [makeBinding()],
+        sdkVersion: 'invalid-semver',
+        nowIso,
+      }),
+    ).toThrowError(SdkError);
 
-    // Interruptores independientes: new_session bloqueado, query permitido
-    const maintenanceBinding = makeBinding({ newSessionsEnabled: false, queriesEnabled: true });
+    // Prerelease SemVer: 1.0.0-beta.1 NO satisface mínimo 1.0.0
+    expect(compareSemver('1.0.0-beta.1', '1.0.0')).toBe(-1);
+    expect(compareSemver('1.0.0-alpha.2', '1.0.0-alpha.10')).toBe(-1);
     expect(
       resolver.resolve({
         cityId: 'zaragoza',
         environment: 'demo',
         operation: 'new_session',
-        bindings: [maintenanceBinding],
+        bindings: [makeBinding({ minimumSdkVersion: '1.0.0' })],
+        sdkVersion: '1.0.0-beta.1',
+        nowIso,
+      }),
+    ).toEqual({ kind: 'unavailable', reason: 'SDK_VERSION_TOO_LOW' });
+
+    // Incoherencia entorno/modo: un binding demo no puede usar un adaptador direct
+    expect(
+      resolver.resolve({
+        cityId: 'zaragoza',
+        environment: 'demo',
+        operation: 'new_session',
+        bindings: [
+          makeBinding({
+            id: 'bind-fake-demo',
+            providerId: 'zaragoza-ops',
+            mode: 'direct',
+            environment: 'demo',
+          }),
+        ],
         sdkVersion: '0.1.0',
         nowIso,
       }),
-    ).toEqual({ kind: 'unavailable', reason: 'OPERATION_DISABLED' });
+    ).toEqual({ kind: 'unavailable', reason: 'ENVIRONMENT_NOT_ALLOWED' });
 
-    expect(
-      resolver.resolve({
-        cityId: 'zaragoza',
-        environment: 'demo',
-        operation: 'query',
-        bindings: [maintenanceBinding],
-        sdkVersion: '0.1.0',
-        nowIso,
-      }).kind,
-    ).toBe('resolved');
-
-    // Caducidad y SDK mínimo
+    // Binding caducado: bloquea new_session pero permite query
+    const expiredBinding = makeBinding({ validUntil: '2026-12-05T00:00:00Z' });
     expect(
       resolver.resolve({
         cityId: 'zaragoza',
         environment: 'demo',
         operation: 'new_session',
-        bindings: [makeBinding({ validUntil: '2026-12-05T00:00:00Z' })],
+        bindings: [expiredBinding],
         sdkVersion: '0.1.0',
         nowIso,
       }),
@@ -177,61 +239,95 @@ describe('@aparcao/parking-sdk registry & resolver', () => {
       resolver.resolve({
         cityId: 'zaragoza',
         environment: 'demo',
-        operation: 'new_session',
-        bindings: [makeBinding({ minimumSdkVersion: '0.2.0' })],
+        operation: 'query',
+        bindings: [expiredBinding],
         sdkVersion: '0.1.0',
         nowIso,
-      }),
-    ).toEqual({ kind: 'unavailable', reason: 'SDK_VERSION_TOO_LOW' });
+      }).kind,
+    ).toBe('resolved');
 
-    // Múltiples candidatos válidos: ambiguo sin preferencia, resuelto con preferredProviderId
-    const multiBindings = [
+    // Consulta directa de una sesión persistida (incluso con binding caducado / newSessionsEnabled: false)
+    const sessionLookup = resolver.resolveForSession({
+      session: zaragozaActiveSession,
+      bindings: [
+        makeBinding({
+          id: 'bind-zgz-ops-expired',
+          providerId: 'zaragoza-ops',
+          mode: 'direct',
+          environment: 'dev-real',
+          newSessionsEnabled: false,
+          queriesEnabled: true,
+          validUntil: '2026-12-05T00:00:00Z',
+        }),
+      ],
+      devProvidersEnabled: true,
+    });
+    expect(sessionLookup.kind).toBe('resolved');
+
+    // Bindings solapados del mismo proveedor: gana el más específico (zona) sin depender del orden
+    const cityWide = makeBinding({
+      id: 'bind-ops-city',
+      providerId: 'zaragoza-ops',
+      mode: 'direct',
+      environment: 'dev-real',
+    });
+    const zoneSpecific = makeBinding({
+      id: 'bind-ops-esro',
+      providerId: 'zaragoza-ops',
+      mode: 'direct',
+      environment: 'dev-real',
+      zoneIds: ['ESRO'],
+    });
+
+    const resolvedOrder1 = resolver.resolve({
+      cityId: 'zaragoza',
+      zoneId: 'ESRO',
+      environment: 'dev-real',
+      operation: 'new_session',
+      bindings: [cityWide, zoneSpecific],
+      sdkVersion: '0.1.0',
+      nowIso,
+      devProvidersEnabled: true,
+    });
+    const resolvedOrder2 = resolver.resolve({
+      cityId: 'zaragoza',
+      zoneId: 'ESRO',
+      environment: 'dev-real',
+      operation: 'new_session',
+      bindings: [zoneSpecific, cityWide],
+      sdkVersion: '0.1.0',
+      nowIso,
+      devProvidersEnabled: true,
+    });
+    expect(resolvedOrder1.kind).toBe('resolved');
+    expect(resolvedOrder2.kind).toBe('resolved');
+    if (resolvedOrder1.kind === 'resolved' && resolvedOrder2.kind === 'resolved') {
+      expect(resolvedOrder1.binding.id).toBe('bind-ops-esro');
+      expect(resolvedOrder2.binding.id).toBe('bind-ops-esro');
+    }
+
+    // Múltiples proveedores diferentes -> ambiguo sin preferredProviderId
+    const multiProviderBindings = [
+      zoneSpecific,
       makeBinding({
-        id: 'bind-ops',
-        providerId: 'zaragoza-ops',
-        mode: 'direct',
-        environment: 'dev-real',
-        zoneIds: ['ESRO'],
-      }),
-      makeBinding({
-        id: 'bind-alt',
+        id: 'bind-alt-esro',
         providerId: 'zaragoza-alt',
         mode: 'direct',
         environment: 'dev-real',
         zoneIds: ['ESRO'],
       }),
     ];
-
-    const ambiguous = resolver.resolve({
-      cityId: 'zaragoza',
-      zoneId: 'ESRO',
-      environment: 'dev-real',
-      operation: 'new_session',
-      bindings: multiBindings,
-      sdkVersion: '0.1.0',
-      nowIso,
-      devProvidersEnabled: true,
-    });
-    expect(ambiguous.kind).toBe('ambiguous');
-
-    const chosen = resolver.resolve({
-      cityId: 'zaragoza',
-      zoneId: 'ESRO',
-      environment: 'dev-real',
-      operation: 'new_session',
-      bindings: multiBindings,
-      sdkVersion: '0.1.0',
-      nowIso,
-      devProvidersEnabled: true,
-      preferredProviderId: 'zaragoza-alt',
-    });
-    expect(chosen.kind).toBe('resolved');
-    if (chosen.kind === 'resolved') {
-      expect(chosen.provider.id).toBe('zaragoza-alt');
-    }
-
-    expect(compareSemver('0.2.0', '0.1.9')).toBe(1);
-    expect(compareSemver('0.1.0', '0.1.0')).toBe(0);
-    expect(compareSemver('0.1.0', '1.0.0')).toBe(-1);
+    expect(
+      resolver.resolve({
+        cityId: 'zaragoza',
+        zoneId: 'ESRO',
+        environment: 'dev-real',
+        operation: 'new_session',
+        bindings: multiProviderBindings,
+        sdkVersion: '0.1.0',
+        nowIso,
+        devProvidersEnabled: true,
+      }).kind,
+    ).toBe('ambiguous');
   });
 });

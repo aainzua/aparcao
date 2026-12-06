@@ -5,21 +5,28 @@ export interface ExternalNavigator {
   open(action: ExternalAction): Promise<void>;
 }
 
-/** Valida que una acción externa usa HTTPS y coincide exactamente con su host permitido. */
+/** Valida que una acción externa usa HTTPS, carece de credenciales en la URL y coincide con su host permitido. */
 export function assertExternalActionSafe(action: ExternalAction): URL {
   let parsed: URL;
   try {
     parsed = new URL(action.url);
-  } catch (error) {
-    throw new SdkError('VALIDATION_ERROR', `Invalid external action URL: ${action.url}`, {
-      cause: error,
-    });
+  } catch {
+    throw new SdkError('VALIDATION_ERROR', 'Invalid external action URL');
+  }
+
+  const safeTarget = `${parsed.origin}${parsed.pathname}`;
+
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new SdkError(
+      'VALIDATION_ERROR',
+      `External action URLs with embedded credentials are not allowed (${safeTarget})`,
+    );
   }
 
   if (parsed.protocol !== 'https:') {
     throw new SdkError(
       'VALIDATION_ERROR',
-      `External actions must use HTTPS (received "${parsed.protocol}")`,
+      `External actions must use HTTPS (received "${parsed.protocol}" for ${safeTarget})`,
     );
   }
 
@@ -68,9 +75,26 @@ const SENSITIVE_KEY_NAMES = new Set([
   'ah',
   'authhash',
   'authorization',
+  'cookie',
+  'setcookie',
   'plate',
+  'platenumber',
   'pan',
   'cvv',
+  'cardnumber',
+  'dsmerchantparameters',
+  'dssignature',
+  'signature',
+  'iban',
+  'nif',
+  'dni',
+  'email',
+  'phone',
+  'mobile',
+  'address',
+  'apikey',
+  'bearer',
+  'credential',
   'lat',
   'lon',
   'lng',
@@ -87,31 +111,139 @@ function isSensitiveKey(key: string): boolean {
   return (
     normalized.includes('token') ||
     normalized.includes('password') ||
-    normalized.includes('secret')
+    normalized.includes('secret') ||
+    normalized.includes('cookie') ||
+    normalized.includes('signature') ||
+    normalized.includes('credential') ||
+    normalized.includes('apikey') ||
+    normalized.includes('cardnumber') ||
+    normalized.includes('platenumber')
   );
 }
 
-function redactValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item));
-  }
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = isSensitiveKey(k) ? '[REDACTED]' : redactValue(v);
+function sanitizeErrorMessage(message: string): string {
+  return message.replace(/https?:\/\/[^\s]+/gi, (match) => {
+    try {
+      const parsed = new URL(match);
+      return `${parsed.origin}${parsed.pathname}`;
+    } catch {
+      return '[REDACTED_URL]';
     }
-    return out;
-  }
-  return value;
+  });
 }
 
-/** Redacta claves sensibles (tokens, contraseñas, mui, matrículas, coordenadas y pago) para logs. */
+function createSafeRecord(): Record<string, unknown> {
+  return Object.create(null) as Record<string, unknown>;
+}
+
+function setSafeProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function redactValue(value: unknown, seen: WeakSet<object>): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
+  }
+
+  if (value instanceof Error) {
+    const out = createSafeRecord();
+    setSafeProperty(out, 'name', value.name);
+    setSafeProperty(out, 'message', sanitizeErrorMessage(value.message));
+    return out;
+  }
+
+  if (seen.has(value)) {
+    return '[Circular]';
+  }
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item, seen));
+  }
+
+  if (typeof Headers !== 'undefined' && value instanceof Headers) {
+    const out = createSafeRecord();
+    value.forEach((headerVal, headerKey) => {
+      setSafeProperty(
+        out,
+        headerKey,
+        isSensitiveKey(headerKey) ? '[REDACTED]' : headerVal,
+      );
+    });
+    return out;
+  }
+
+  if (value instanceof Map) {
+    const entries: unknown[] = [];
+    for (const [k, v] of value.entries()) {
+      const keyStr = typeof k === 'string' ? k : '';
+      entries.push([
+        k,
+        keyStr.length > 0 && isSensitiveKey(keyStr)
+          ? '[REDACTED]'
+          : redactValue(v, seen),
+      ]);
+    }
+    return entries;
+  }
+
+  if (value instanceof Set) {
+    return Array.from(value.values()).map((item) => redactValue(item, seen));
+  }
+
+  const out = createSafeRecord();
+  for (const key of Object.keys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc) {
+      continue;
+    }
+    if (isSensitiveKey(key)) {
+      setSafeProperty(out, key, '[REDACTED]');
+      continue;
+    }
+    if (!('value' in desc)) {
+      setSafeProperty(out, key, '[Getter]');
+      continue;
+    }
+    setSafeProperty(out, key, redactValue(desc.value, seen));
+  }
+  return out;
+}
+
+/** Redacta claves sensibles (tokens, contraseñas, mui, matrículas, coordenadas, Redsys y pago) de forma segura para logs. */
 export function redactSensitiveFields(
   fields: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(fields)) {
-    result[key] = isSensitiveKey(key) ? '[REDACTED]' : redactValue(value);
+  const seen = new WeakSet<object>();
+  seen.add(fields);
+  const result = createSafeRecord();
+  for (const key of Object.keys(fields)) {
+    const desc = Object.getOwnPropertyDescriptor(fields, key);
+    if (!desc) {
+      continue;
+    }
+    if (isSensitiveKey(key)) {
+      setSafeProperty(result, key, '[REDACTED]');
+      continue;
+    }
+    if (!('value' in desc)) {
+      setSafeProperty(result, key, '[Getter]');
+      continue;
+    }
+    setSafeProperty(result, key, redactValue(desc.value, seen));
   }
   return result;
 }

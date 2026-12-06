@@ -54,6 +54,7 @@ export const sessionStatusSchema = z.enum([
   'PREPARING',
   'PREPARED',
   'CONFIRM_PENDING',
+  'ACTION_REQUIRED',
   'ACTIVE',
   'EXTEND_PENDING',
   'STOP_PENDING',

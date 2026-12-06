@@ -18,7 +18,7 @@ export interface HttpResponse {
 }
 
 export interface HttpPolicy {
-  readonly allowedHosts: readonly string[];
+  readonly allowedOrigins: readonly string[];
   readonly allowCleartextHttp?: boolean | undefined;
 }
 
@@ -26,15 +26,48 @@ export interface HttpTransport {
   send(request: HttpRequest): Promise<HttpResponse>;
 }
 
-/** Valida que una URL cumple el esquema permitido y la allowlist de hosts del adaptador. */
+function sanitizeUrlForTelemetry(parsed: URL): string {
+  return `${parsed.origin}${parsed.pathname}`;
+}
+
+function normalizeAllowedOrigins(origins: readonly string[]): Set<string> {
+  const normalized = new Set<string>();
+  for (const rawOrigin of origins) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawOrigin);
+    } catch {
+      throw new SdkError('VALIDATION_ERROR', 'Invalid origin in HTTP policy');
+    }
+    if (
+      parsed.origin === 'null' ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.pathname !== '/' ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      throw new SdkError('VALIDATION_ERROR', `Invalid allowed origin "${parsed.origin}"`);
+    }
+    normalized.add(parsed.origin.toLowerCase());
+  }
+  return normalized;
+}
+
+/** Valida que una URL cumple el esquema permitido y la allowlist de orígenes completos (protocolo + host + puerto). */
 export function assertUrlAllowedByPolicy(url: string, policy: HttpPolicy): URL {
   let parsed: URL;
   try {
     parsed = new URL(url);
-  } catch (error) {
-    throw new SdkError('VALIDATION_ERROR', `Invalid HTTP request URL: ${url}`, {
-      cause: error,
-    });
+  } catch {
+    throw new SdkError('VALIDATION_ERROR', 'Invalid HTTP request URL');
+  }
+
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new SdkError(
+      'VALIDATION_ERROR',
+      `URLs with embedded credentials are not allowed (${sanitizeUrlForTelemetry(parsed)})`,
+    );
   }
 
   const isHttps = parsed.protocol === 'https:';
@@ -42,18 +75,15 @@ export function assertUrlAllowedByPolicy(url: string, policy: HttpPolicy): URL {
   if (!isHttps && !isAllowedHttp) {
     throw new SdkError(
       'VALIDATION_ERROR',
-      `Disallowed protocol "${parsed.protocol}" for URL ${url}`,
+      `Disallowed protocol "${parsed.protocol}" for ${sanitizeUrlForTelemetry(parsed)}`,
     );
   }
 
-  const normalizedHost = parsed.hostname.toLowerCase();
-  const hostAllowed = policy.allowedHosts.some(
-    (allowed) => allowed.toLowerCase() === normalizedHost,
-  );
-  if (!hostAllowed) {
+  const allowedSet = normalizeAllowedOrigins(policy.allowedOrigins);
+  if (parsed.origin === 'null' || !allowedSet.has(parsed.origin.toLowerCase())) {
     throw new SdkError(
       'VALIDATION_ERROR',
-      `Host "${parsed.hostname}" is not allowed by adapter HTTP policy`,
+      `Origin "${parsed.origin}" is not allowed by adapter HTTP policy`,
     );
   }
 
@@ -67,34 +97,63 @@ export class FetchHttpTransport implements HttpTransport {
   ) {}
 
   async send(request: HttpRequest): Promise<HttpResponse> {
-    assertUrlAllowedByPolicy(request.url, this.policy);
+    const parsedUrl = assertUrlAllowedByPolicy(request.url, this.policy);
+    const safeTarget = sanitizeUrlForTelemetry(parsedUrl);
+
+    if (request.timeoutMs !== undefined) {
+      if (!Number.isFinite(request.timeoutMs) || request.timeoutMs <= 0) {
+        throw new SdkError(
+          'VALIDATION_ERROR',
+          'HTTP timeoutMs must be a positive finite number',
+        );
+      }
+    }
+
+    if (request.signal?.aborted === true) {
+      throw new SdkError(
+        'VALIDATION_ERROR',
+        `HTTP request aborted before sending (${safeTarget})`,
+        { retryable: false },
+      );
+    }
 
     const controller = new AbortController();
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let didTimeout = false;
+    let didExternalAbort = false;
+    let rejectTimeoutPromise: ((reason?: unknown) => void) | undefined;
+
+    const timeoutRace =
+      request.timeoutMs !== undefined
+        ? new Promise<never>((_resolve, reject) => {
+            rejectTimeoutPromise = reject;
+          })
+        : undefined;
 
     const onExternalAbort = (): void => {
-      controller.abort(request.signal?.reason);
+      didExternalAbort = true;
+      controller.abort();
     };
 
     if (request.signal) {
-      if (request.signal.aborted) {
-        controller.abort(request.signal.reason);
-      } else {
-        request.signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
+      request.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
-    if (request.timeoutMs !== undefined && request.timeoutMs > 0) {
+    if (request.timeoutMs !== undefined) {
       timeoutHandle = setTimeout(() => {
         didTimeout = true;
-        controller.abort(new Error(`Request timed out after ${request.timeoutMs}ms`));
+        const err = new Error(`Request timed out after ${request.timeoutMs}ms`);
+        controller.abort(err);
+        rejectTimeoutPromise?.(err);
       }, request.timeoutMs);
     }
+
+    const isSafeToRetry = request.method === 'GET';
 
     try {
       const init: RequestInit = {
         method: request.method,
+        redirect: 'error',
         signal: controller.signal,
       };
       if (request.headers !== undefined) {
@@ -104,28 +163,35 @@ export class FetchHttpTransport implements HttpTransport {
         init.body = request.body;
       }
 
-      const response = await this.fetchFn(request.url, init);
-      const bodyText = await response.text();
-      const headers: Record<string, string> = {};
-      response.headers.forEach((value, key) => {
-        headers[key.toLowerCase()] = value;
-      });
-
-      return {
-        status: response.status,
-        headers,
-        bodyText,
-      };
-    } catch (error) {
-      if (didTimeout) {
-        throw new SdkError('OUTCOME_UNKNOWN', `HTTP request timed out: ${request.url}`, {
-          retryable: true,
-          cause: error,
+      const executeRequest = async (): Promise<HttpResponse> => {
+        const response = await this.fetchFn(request.url, init);
+        const bodyText = await response.text();
+        const headers: Record<string, string> = {};
+        response.headers.forEach((value, key) => {
+          headers[key.toLowerCase()] = value;
         });
+
+        return {
+          status: response.status,
+          headers,
+          bodyText,
+        };
+      };
+
+      if (timeoutRace) {
+        return await Promise.race([executeRequest(), timeoutRace]);
       }
-      throw new SdkError('OFFLINE', `HTTP transport failed for ${request.url}`, {
-        retryable: true,
-        cause: error,
+      return await executeRequest();
+    } catch {
+      if (didTimeout || didExternalAbort) {
+        throw new SdkError(
+          'OUTCOME_UNKNOWN',
+          `HTTP request did not complete for ${safeTarget}`,
+          { retryable: isSafeToRetry },
+        );
+      }
+      throw new SdkError('OFFLINE', `HTTP transport failed for ${safeTarget}`, {
+        retryable: isSafeToRetry,
       });
     } finally {
       if (timeoutHandle !== undefined) {

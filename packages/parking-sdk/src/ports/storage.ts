@@ -71,9 +71,16 @@ export const PENDING_OPERATION_STATUSES: readonly SessionStatus[] = [
   'PREPARING',
   'PREPARED',
   'CONFIRM_PENDING',
+  'ACTION_REQUIRED',
   'EXTEND_PENDING',
   'STOP_PENDING',
   'UNKNOWN',
+] as const;
+
+export const TERMINAL_OPERATION_STATUSES: readonly SessionStatus[] = [
+  'ENDED',
+  'EXPIRED',
+  'REJECTED',
 ] as const;
 
 export const ACTIVE_SESSION_STATUSES: readonly SessionStatus[] = [
@@ -86,6 +93,7 @@ export interface OperationStore {
   saveOperation(record: OperationRecord): Promise<void>;
   getOperation(operationId: string): Promise<OperationRecord | null>;
   getOperationByIdempotencyKey(
+    environment: RuntimeEnvironment,
     providerId: string,
     idempotencyKey: string,
   ): Promise<OperationRecord | null>;
@@ -97,27 +105,98 @@ export interface OperationStore {
   listSessions(filter?: SessionListFilter | undefined): Promise<ParkingSession[]>;
 }
 
+export function assertOperationTransitionValid(
+  existing: OperationRecord,
+  incoming: OperationRecord,
+): void {
+  if (
+    existing.environment !== incoming.environment ||
+    existing.providerId !== incoming.providerId ||
+    existing.cityId !== incoming.cityId ||
+    existing.idempotencyKey !== incoming.idempotencyKey ||
+    existing.intentHash !== incoming.intentHash
+  ) {
+    throw new SdkError(
+      'CONFLICT',
+      `Operation "${incoming.id}" cannot mutate immutable identity fields`,
+    );
+  }
+
+  if (Date.parse(incoming.updatedAt) < Date.parse(existing.updatedAt)) {
+    throw new SdkError(
+      'CONFLICT',
+      `Stale operation snapshot rejected for "${incoming.id}"`,
+    );
+  }
+
+  if (
+    TERMINAL_OPERATION_STATUSES.includes(existing.status) &&
+    PENDING_OPERATION_STATUSES.includes(incoming.status)
+  ) {
+    throw new SdkError(
+      'CONFLICT',
+      `Operation "${incoming.id}" cannot revert from terminal status "${existing.status}" to "${incoming.status}"`,
+    );
+  }
+}
+
+export function assertSessionTransitionValid(
+  existing: ParkingSession,
+  incoming: ParkingSession,
+): void {
+  if (
+    existing.environment !== incoming.environment ||
+    existing.providerId !== incoming.providerId ||
+    existing.cityId !== incoming.cityId ||
+    existing.mode !== incoming.mode
+  ) {
+    throw new SdkError(
+      'CONFLICT',
+      `Session "${incoming.id}" cannot mutate immutable identity fields`,
+    );
+  }
+
+  if (Date.parse(incoming.lastSyncedAt) < Date.parse(existing.lastSyncedAt)) {
+    throw new SdkError(
+      'CONFLICT',
+      `Stale session snapshot rejected for "${incoming.id}"`,
+    );
+  }
+}
+
 export class InMemoryOperationStore implements OperationStore {
   private readonly operations = new Map<string, OperationRecord>();
   private readonly idempotencyIndex = new Map<string, string>();
   private readonly sessions = new Map<string, ParkingSession>();
 
-  private idempotencyCompositeKey(providerId: string, idempotencyKey: string): string {
-    return `${providerId}\0${idempotencyKey}`;
+  private idempotencyCompositeKey(
+    environment: RuntimeEnvironment,
+    providerId: string,
+    idempotencyKey: string,
+  ): string {
+    return `${environment}\0${providerId}\0${idempotencyKey}`;
   }
 
   async saveOperation(record: OperationRecord): Promise<void> {
     const validated = operationRecordSchema.parse(record);
     const compositeKey = this.idempotencyCompositeKey(
+      validated.environment,
       validated.providerId,
       validated.idempotencyKey,
     );
-    const existingId = this.idempotencyIndex.get(compositeKey);
-    if (existingId !== undefined) {
-      const existing = this.operations.get(existingId);
+
+    const existingById = this.operations.get(validated.id);
+    if (existingById) {
+      assertOperationTransitionValid(existingById, validated);
+    }
+
+    const existingIdByKey = this.idempotencyIndex.get(compositeKey);
+    if (existingIdByKey !== undefined) {
+      const existingByKey = this.operations.get(existingIdByKey);
       if (
-        existing &&
-        (existing.id !== validated.id || existing.intentHash !== validated.intentHash)
+        existingByKey &&
+        (existingByKey.id !== validated.id ||
+          existingByKey.intentHash !== validated.intentHash)
       ) {
         throw new SdkError(
           'CONFLICT',
@@ -136,11 +215,12 @@ export class InMemoryOperationStore implements OperationStore {
   }
 
   async getOperationByIdempotencyKey(
+    environment: RuntimeEnvironment,
     providerId: string,
     idempotencyKey: string,
   ): Promise<OperationRecord | null> {
     const existingId = this.idempotencyIndex.get(
-      this.idempotencyCompositeKey(providerId, idempotencyKey),
+      this.idempotencyCompositeKey(environment, providerId, idempotencyKey),
     );
     if (existingId === undefined) {
       return null;
@@ -160,12 +240,16 @@ export class InMemoryOperationStore implements OperationStore {
         results.push(operationRecordSchema.parse(op));
       }
     }
-    results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    results.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     return results;
   }
 
   async saveSession(session: ParkingSession): Promise<void> {
     const validated = parkingSessionSchema.parse(session);
+    const existing = this.sessions.get(validated.id);
+    if (existing) {
+      assertSessionTransitionValid(existing, validated);
+    }
     this.sessions.set(validated.id, validated);
   }
 
@@ -188,7 +272,7 @@ export class InMemoryOperationStore implements OperationStore {
       }
       results.push(parkingSessionSchema.parse(session));
     }
-    results.sort((a, b) => b.lastSyncedAt.localeCompare(a.lastSyncedAt));
+    results.sort((a, b) => Date.parse(b.lastSyncedAt) - Date.parse(a.lastSyncedAt));
     return results;
   }
 }

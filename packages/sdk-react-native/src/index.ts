@@ -9,16 +9,15 @@ export const STORAGE_BACKENDS = {
 
 export {
   ExpoSqliteOperationStore,
-  SCHEMA_MIGRATIONS,
   type AssertExpoSqliteDriverCompatible,
   type SqliteDriver,
+  type SqliteExecutor,
   type SqliteMigration,
   type SqliteParam,
 } from './sqlite-operation-store';
 
 export {
   ExpoSecureTokenStore,
-  buildSecureStoreKey,
   type AssertExpoSecureStoreDriverCompatible,
   type SecureStoreDriver,
 } from './secure-token-store';

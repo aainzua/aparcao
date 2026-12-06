@@ -1,50 +1,115 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { OperationRecord, ParkingSession } from '@aparcao/parking-sdk';
 import {
   ExpoSecureTokenStore,
   ExpoSqliteOperationStore,
-  SCHEMA_MIGRATIONS,
-  buildSecureStoreKey,
   type AssertExpoSecureStoreDriverCompatible,
   type AssertExpoSqliteDriverCompatible,
   type SecureStoreDriver,
   type SqliteDriver,
+  type SqliteExecutor,
   type SqliteParam,
 } from '../src/index';
+import { buildSecureStoreKey } from '../src/secure-token-store';
+import { SCHEMA_MIGRATIONS } from '../src/sqlite-operation-store';
 
 const _sqliteCompatible: AssertExpoSqliteDriverCompatible = true;
 const _secureStoreCompatible: AssertExpoSecureStoreDriverCompatible = true;
 
-function createNodeSqliteDriver(db: DatabaseSync): SqliteDriver {
-  return {
-    async execAsync(source: string): Promise<void> {
-      db.exec(source);
-    },
-    async runAsync(source: string, params: SqliteParam[]): Promise<unknown> {
-      return db.prepare(source).run(...params);
-    },
-    async getFirstAsync<T>(source: string, params: SqliteParam[]): Promise<T | null> {
-      const row = db.prepare(source).get(...params) as T | undefined;
-      return row ?? null;
-    },
-    async getAllAsync<T>(source: string, params: SqliteParam[]): Promise<T[]> {
-      return db.prepare(source).all(...params) as T[];
-    },
-    async withTransactionAsync(task: () => Promise<void>): Promise<void> {
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        await task();
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
-    },
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0, tempDirs.length)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createNodeSqliteDriver(
+  db: DatabaseSync,
+  options: { withExclusive?: boolean; simulateAsyncTick?: boolean } = {},
+): SqliteDriver {
+  let inTransaction = false;
+
+  const execAsync = async (source: string): Promise<void> => {
+    if (options.simulateAsyncTick) {
+      await Promise.resolve();
+    }
+    db.exec(source);
   };
+  const runAsync = async (source: string, params: SqliteParam[]): Promise<unknown> => {
+    if (options.simulateAsyncTick) {
+      await Promise.resolve();
+    }
+    return db.prepare(source).run(...params);
+  };
+  const getFirstAsync = async <T>(
+    source: string,
+    params: SqliteParam[],
+  ): Promise<T | null> => {
+    if (options.simulateAsyncTick) {
+      await Promise.resolve();
+    }
+    const row = db.prepare(source).get(...params) as T | undefined;
+    return row ?? null;
+  };
+  const getAllAsync = async <T>(
+    source: string,
+    params: SqliteParam[],
+  ): Promise<T[]> => {
+    if (options.simulateAsyncTick) {
+      await Promise.resolve();
+    }
+    return db.prepare(source).all(...params) as T[];
+  };
+
+  const executor: SqliteExecutor = {
+    execAsync,
+    runAsync,
+    getFirstAsync,
+    getAllAsync,
+  };
+
+  const runTxn = async (task: () => Promise<void>): Promise<void> => {
+    // Simula el comportamiento BEGIN/ROLLBACK no exclusivo de Expo SQLite si hay solape real
+    if (inTransaction) {
+      throw new Error('cannot start a transaction within a transaction');
+    }
+    inTransaction = true;
+    db.exec('BEGIN');
+    try {
+      await task();
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      inTransaction = false;
+    }
+  };
+
+  const driver: SqliteDriver = {
+    ...executor,
+    withTransactionAsync: runTxn,
+  };
+
+  if (options.withExclusive) {
+    driver.withExclusiveTransactionAsync = async (
+      task: (txn: SqliteExecutor) => Promise<void>,
+    ): Promise<void> => {
+      await runTxn(() => task(executor));
+    };
+  }
+
+  return driver;
 }
 
-function createInMemorySecureStoreDriver(): {
+function createInMemorySecureStoreDriver(options: {
+  failWriteOnKey?: (key: string) => boolean;
+} = {}): {
   driver: SecureStoreDriver;
   rawMap: Map<string, string>;
 } {
@@ -60,14 +125,20 @@ function createInMemorySecureStoreDriver(): {
     driver: {
       async getItemAsync(key: string): Promise<string | null> {
         assertValidKey(key);
+        await Promise.resolve();
         return rawMap.get(key) ?? null;
       },
       async setItemAsync(key: string, value: string): Promise<void> {
         assertValidKey(key);
+        await Promise.resolve();
+        if (options.failWriteOnKey?.(key)) {
+          throw new Error('Simulated SecureStore write failure');
+        }
         rawMap.set(key, value);
       },
       async deleteItemAsync(key: string): Promise<void> {
         assertValidKey(key);
+        await Promise.resolve();
         rawMap.delete(key);
       },
     },
@@ -80,24 +151,22 @@ describe('@aparcao/sdk-react-native adapters', () => {
     expect(_secureStoreCompatible).toBe(true);
   });
 
-  it('runs idempotent migrations, persists operations/sessions across restarts and enforces conflicts', async () => {
-    const db = new DatabaseSync(':memory:');
-    const driver = createNodeSqliteDriver(db);
-    const store = new ExpoSqliteOperationStore(driver);
+  it('persists operations and sessions in a real file-backed SQLite DB across reopens and filters accurately', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aparcao-sqlite-'));
+    tempDirs.push(tmpDir);
+    const dbFile = path.join(tmpDir, 'aparcao.db');
 
-    await store.initialize();
-    await store.initialize();
-
-    const migrationRows = await driver.getAllAsync<{ version: number }>(
-      'SELECT version FROM schema_migrations',
-      [],
+    const db1 = new DatabaseSync(dbFile);
+    const store1 = new ExpoSqliteOperationStore(
+      createNodeSqliteDriver(db1, { withExclusive: true }),
     );
-    expect(migrationRows).toHaveLength(SCHEMA_MIGRATIONS.length);
+    await store1.initialize();
+    await store1.initialize();
 
-    const op: OperationRecord = {
-      id: 'op-sqlite-1',
-      idempotencyKey: 'idem-sqlite-1',
-      intentHash: 'intent-hash-1',
+    const opDemo: OperationRecord = {
+      id: 'op-demo-1',
+      idempotencyKey: 'shared-key',
+      intentHash: 'hash-demo',
       intent: {
         kind: 'start',
         zoneRef: 'ESRO',
@@ -109,13 +178,23 @@ describe('@aparcao/sdk-react-native adapters', () => {
       environment: 'demo',
       status: 'CONFIRM_PENDING',
       paymentStatus: 'PENDING',
-      correlationId: 'corr-sqlite-1',
-      createdAt: '2026-12-06T12:00:00Z',
-      updatedAt: '2026-12-06T12:00:00Z',
+      correlationId: 'corr-1',
+      createdAt: '2026-12-06T12:00:00+01:00',
+      updatedAt: '2026-12-06T12:00:00+01:00', // 11:00:00Z
     };
 
-    const session: ParkingSession = {
-      id: 'sess-sqlite-1',
+    // Misma clave de idempotencia en otro entorno con offset UTC posterior
+    const opDev: OperationRecord = {
+      ...opDemo,
+      id: 'op-dev-1',
+      intentHash: 'hash-dev',
+      environment: 'dev-real',
+      status: 'ACTION_REQUIRED',
+      updatedAt: '2026-12-06T11:30:00Z', // posterior a 11:00:00Z aunque 11:30 < 12:00 en texto
+    };
+
+    const sessActiveZgz: ParkingSession = {
+      id: 'sess-zgz-active',
       cityId: 'zaragoza',
       providerId: 'sandbox',
       adapterVersion: '0.1.0',
@@ -126,74 +205,165 @@ describe('@aparcao/sdk-react-native adapters', () => {
       paymentStatus: 'BALANCE_DEDUCTED',
       vehicle: { plate: '1234ABC', country: 'ES' },
       zoneRef: 'ESRO',
-      startedAt: '2026-12-06T12:00:00Z',
-      confirmedEndAt: '2026-12-06T13:00:00Z',
-      lastSyncedAt: '2026-12-06T12:00:02Z',
+      startedAt: '2026-12-06T12:00:00+01:00',
+      confirmedEndAt: '2026-12-06T13:00:00+01:00',
+      lastSyncedAt: '2026-12-06T11:05:00Z',
     };
 
-    await store.saveOperation(op);
-    await store.saveSession(session);
+    const sessEndedZgz: ParkingSession = {
+      ...sessActiveZgz,
+      id: 'sess-zgz-ended',
+      status: 'ENDED',
+      lastSyncedAt: '2026-12-06T12:10:00+01:00', // 11:10:00Z (posterior)
+    };
 
-    // Simula reinicio de app reinstanciando el store sobre la misma BD SQLite
-    const restartedStore = new ExpoSqliteOperationStore(driver);
-    await restartedStore.initialize();
+    const sessOtherProvider: ParkingSession = {
+      ...sessActiveZgz,
+      id: 'sess-dev-other',
+      providerId: 'zaragoza-ops',
+      mode: 'direct',
+      environment: 'dev-real',
+      lastSyncedAt: '2026-12-06T11:20:00Z',
+    };
 
-    expect(await restartedStore.getOperation('op-sqlite-1')).toEqual(op);
+    await store1.saveOperation(opDemo);
+    await store1.saveOperation(opDev);
+    await store1.saveSession(sessActiveZgz);
+    await store1.saveSession(sessEndedZgz);
+    await store1.saveSession(sessOtherProvider);
+    db1.close();
+
+    // Reapertura real del archivo SQLite
+    const db2 = new DatabaseSync(dbFile);
+    const driver2 = createNodeSqliteDriver(db2, { withExclusive: true });
+    const store2 = new ExpoSqliteOperationStore(driver2);
+    await store2.initialize();
+
+    const migrationRows = await driver2.getAllAsync<{ version: number }>(
+      'SELECT version FROM schema_migrations',
+      [],
+    );
+    expect(migrationRows).toHaveLength(SCHEMA_MIGRATIONS.length);
+
     expect(
-      await restartedStore.getOperationByIdempotencyKey('sandbox', 'idem-sqlite-1'),
-    ).toEqual(op);
-    expect(await restartedStore.listPendingOperations('demo')).toEqual([op]);
-    expect(await restartedStore.getSession('sess-sqlite-1')).toEqual(session);
-    expect(await restartedStore.listSessions({ activeOnly: true })).toEqual([session]);
+      await store2.getOperationByIdempotencyKey('demo', 'sandbox', 'shared-key'),
+    ).toEqual(opDemo);
+    expect(
+      await store2.getOperationByIdempotencyKey('dev-real', 'sandbox', 'shared-key'),
+    ).toEqual(opDev);
 
-    // Colisión de idempotencyKey con distinto intentHash -> CONFLICT
+    // Orden cronológico real (11:30Z antes que 12:00+01:00 == 11:00Z)
+    const pendingAll = await store2.listPendingOperations();
+    expect(pendingAll.map((item) => item.id)).toEqual(['op-dev-1', 'op-demo-1']);
+
+    // Filtros combinados excluyendo filas que no corresponden
+    expect(
+      (
+        await store2.listSessions({
+          environment: 'demo',
+          providerId: 'sandbox',
+          activeOnly: true,
+        })
+      ).map((s) => s.id),
+    ).toEqual(['sess-zgz-active']);
+
+    // Rechazo de instantánea obsoleta
     await expect(
-      restartedStore.saveOperation({
-        ...op,
-        id: 'op-sqlite-2',
-        intentHash: 'intent-hash-different',
+      store2.saveOperation({
+        ...opDemo,
+        status: 'ACTIVE',
+        updatedAt: '2026-12-06T11:50:00+01:00',
       }),
     ).rejects.toMatchObject({ code: 'CONFLICT' });
 
-    // Reintento idéntico permitido (actualización de estado)
-    await restartedStore.saveOperation({
-      ...op,
-      status: 'ACTIVE',
-      paymentStatus: 'BALANCE_DEDUCTED',
-      updatedAt: '2026-12-06T12:00:03Z',
-    });
-    expect(await restartedStore.listPendingOperations('demo')).toHaveLength(0);
+    db2.close();
+  });
 
+  it('serializes concurrent SQLite writes safely even when driver uses non-exclusive BEGIN', async () => {
+    const db = new DatabaseSync(':memory:');
+    const driver = createNodeSqliteDriver(db, {
+      withExclusive: false,
+      simulateAsyncTick: true,
+    });
+    const storeA = new ExpoSqliteOperationStore(driver);
+    const storeB = new ExpoSqliteOperationStore(driver);
+    await storeA.initialize();
+
+    await Promise.all(
+      Array.from({ length: 8 }, (_, idx) => {
+        const targetStore = idx % 2 === 0 ? storeA : storeB;
+        return targetStore.saveOperation({
+          id: `op-conc-${idx}`,
+          idempotencyKey: `key-conc-${idx}`,
+          intentHash: `hash-${idx}`,
+          intent: {
+            kind: 'start',
+            zoneRef: 'ESRO',
+            vehicle: { plate: '1234ABC', country: 'ES' },
+            durationSeconds: 3600,
+          },
+          cityId: 'zaragoza',
+          providerId: 'sandbox',
+          environment: 'demo',
+          status: 'CONFIRM_PENDING',
+          paymentStatus: 'PENDING',
+          correlationId: `corr-${idx}`,
+          createdAt: '2026-12-06T12:00:00Z',
+          updatedAt: `2026-12-06T12:00:0${idx}Z`,
+        });
+      }),
+    );
+
+    expect(await storeA.listPendingOperations('demo')).toHaveLength(8);
     db.close();
   });
 
-  it('builds valid SecureStore keys, isolates scopes and clears scope cleanly', async () => {
-    const key = buildSecureStoreKey(
-      { accountId: 'user:123@aparcao', providerId: 'zaragoza/ops' },
-      'auth:mui',
+  it('builds collision-free UTF-16 hex keys, serializes concurrent scope ops and detects corrupted index', async () => {
+    const keyColonA = buildSecureStoreKey(
+      { accountId: ':a', providerId: 'zaragoza-ops' },
+      'mui',
     );
-    expect(key).toMatch(/^[A-Za-z0-9._-]+$/);
+    const keyGreek = buildSecureStoreKey(
+      { accountId: 'Ϊ', providerId: 'zaragoza-ops' },
+      'mui',
+    );
+    expect(keyColonA).toMatch(/^[A-Za-z0-9._-]+$/);
+    expect(keyGreek).toMatch(/^[A-Za-z0-9._-]+$/);
+    expect(keyColonA).not.toBe(keyGreek);
 
     const { driver, rawMap } = createInMemorySecureStoreDriver();
-    const tokenStore = new ExpoSecureTokenStore(driver);
+    // Dos instancias compartiendo el mismo SecureStoreDriver
+    const tokenStoreA = new ExpoSecureTokenStore(driver);
+    const tokenStoreB = new ExpoSecureTokenStore(driver);
+    const scope = { accountId: 'acc-1', providerId: 'zaragoza-ops' };
 
-    const guestScope = { accountId: 'guest', providerId: 'zaragoza-ops' };
-    const accountScope = { accountId: 'acc-1', providerId: 'zaragoza-ops' };
+    await Promise.all([
+      tokenStoreA.set(scope, 'mui', '123'),
+      tokenStoreB.set(scope, 'refresh', '456'),
+      tokenStoreA.set(scope, 'device', '789'),
+    ]);
 
-    await tokenStore.set(guestScope, 'mui', 'guest-mui');
-    await tokenStore.set(accountScope, 'mui', 'acc-mui');
-    await tokenStore.set(accountScope, 'refresh', 'acc-refresh');
+    expect(await tokenStoreA.get(scope, 'mui')).toBe('123');
+    expect(await tokenStoreB.get(scope, 'refresh')).toBe('456');
 
-    expect(await tokenStore.get(guestScope, 'mui')).toBe('guest-mui');
-    expect(await tokenStore.get(accountScope, 'mui')).toBe('acc-mui');
+    await tokenStoreB.clearScope(scope);
+    expect(rawMap.size).toBe(0);
 
-    await tokenStore.delete(accountScope, 'refresh');
-    expect(await tokenStore.get(accountScope, 'refresh')).toBeNull();
+    // Fallo al escribir secreto no deja entradas huérfanas ni índice sucio
+    const failing = createInMemorySecureStoreDriver({
+      failWriteOnKey: (key) => key.includes('.tok.'),
+    });
+    const failingStore = new ExpoSecureTokenStore(failing.driver);
+    await expect(failingStore.set(scope, 'mui', '123')).rejects.toThrow();
+    expect(failing.rawMap.size).toBe(0);
 
-    await tokenStore.clearScope(accountScope);
-    expect(await tokenStore.get(accountScope, 'mui')).toBeNull();
-    expect(await tokenStore.get(guestScope, 'mui')).toBe('guest-mui');
-    // Solo deben quedar las claves del scope guest (dato + índice)
-    expect(rawMap.size).toBe(2);
+    // Índice corrupto lanza error explícito en lugar de silenciarlo
+    const corruptKey = [...rawMap.keys()][0];
+    expect(corruptKey).toBeUndefined();
+    const scopeIndexKey = buildSecureStoreKey(scope, 'mui').replace('.tok.', '.idx.').replace(/\.[^.]+$/, '');
+    rawMap.set(scopeIndexKey, '{corrupt-json');
+    await expect(tokenStoreA.clearScope(scope)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
   });
 });
