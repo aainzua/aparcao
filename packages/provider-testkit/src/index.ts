@@ -34,3 +34,7 @@ export function describeConformanceTarget(
   }
   return target;
 }
+
+export * from './types';
+export * from './spy-provider';
+export * from './conformance-suite';

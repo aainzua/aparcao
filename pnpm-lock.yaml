@@ -94,6 +94,9 @@ importers:
         specifier: workspace:*
         version: link:../../parking-sdk
     devDependencies:
+      '@aparcao/provider-testkit':
+        specifier: workspace:*
+        version: link:../../provider-testkit
       typescript:
         specifier: ~6.0.3
         version: 6.0.3
