@@ -713,7 +713,7 @@ Medir por proveedor, ciudad y entorno (`demo` / `dev-real` / `prod-real`) sin en
 - [x] **S1-01:** inicializar Git, `.gitignore` (excluyendo `.apk` y secretos), reorganizar `research/`, `pnpm` workspace, TypeScript estricto y Expo development build.
 - [x] **S1-02:** crear paquetes `parking-sdk`, `sdk-react-native`, `parking-providers/sandbox`, `provider-testkit` y `ui`.
 - [x] **S1-03:** escribir ADR-001/002 y los contratos v1 en Zod/TS (`ParkingMapProvider`, `ParkingProvider` con `prepare`/`confirm`, `ParkingFlow`, `TimeStepOption`, `Money`, `ParkingSession`, `PaymentStatus`, `ParkingOutcome`).
-- [ ] **S1-04:** implementar puertos (`Clock`, `OperationStore` SQLite, `SecureTokenStore`, `HttpTransport`), `ProviderRegistry` y `ProviderResolver`.
+- [x] **S1-04:** implementar puertos (`Clock`, `OperationStore` SQLite, `SecureTokenStore`, `HttpTransport`), `ProviderRegistry` y `ProviderResolver`.
 - [ ] **S1-05:** implementar `sandbox-ops` con zonas ficticias de Zaragoza, tramos `− / +`, saldo prepago ficticio, `STOP_PREVIEW` con reembolso, plazas libres y multas ficticias.
 - [ ] **S1-06:** persistir intención y sesión en SQLite, bloquear dobles pulsaciones y probar recuperación tras reinicio y timeout sin `idempotencyKey` nativa.
 - [ ] **S1-07:** construir la pantalla demo Map-first + Bottom Sheet siguiendo [concepto.svg](./concepto.svg): zona (`ESRO`), matrícula (`Cambiar`), stepper `− 1 h 00 min +` con precio en vivo, saldo ficticio, CTA `Aparcar ahora`, transición a sesión activa (`Ampliar` / `Parar` con reembolso) y banner claro de simulación.
