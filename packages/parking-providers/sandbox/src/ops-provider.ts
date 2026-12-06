@@ -5,6 +5,7 @@ import {
   confirmRequestSchema,
   freeSpaceSchema,
   freeSpacesRequestSchema,
+  historyEntrySchema,
   historyRequestSchema,
   isoDateTimeSchema,
   moneySchema,
@@ -12,7 +13,9 @@ import {
   operationLookupSchema,
   parkingIntentSchema,
   parkingNoticeSchema,
+  parkingReceiptSchema,
   parkingRightSchema,
+  parkingSessionSchema,
   preparedOperationSchema,
   providerDescriptorSchema,
   receiptRequestSchema,
@@ -104,6 +107,50 @@ export interface PendingRechargeSnapshot {
   readonly completed: boolean;
 }
 
+export interface SandboxPersistedSessionRecord {
+  readonly session: ParkingSession;
+  readonly zoneCode: string;
+  readonly tariffRef: string;
+  readonly paidMinorUnits: number;
+  readonly paymentRef: string;
+  readonly receiptId: string;
+}
+
+export interface SandboxPersistedNoticeRecord {
+  readonly notice: ParkingNotice;
+  readonly cancelled: boolean;
+}
+
+export interface SandboxPersistedExecutedRecord {
+  readonly providerRef: string;
+  readonly intentKind: ParkingIntent['kind'];
+  readonly vehicle?: VehicleRef | undefined;
+  readonly sessionSnapshot?: ParkingSession | undefined;
+  readonly receiptSnapshot?: ParkingReceipt | undefined;
+}
+
+export interface SandboxPersistedHistoryRecord {
+  readonly seq: number;
+  readonly occurredAtMs: number;
+  readonly entry: HistoryEntry;
+}
+
+export interface SandboxOpsStateSnapshot {
+  readonly version: 1;
+  readonly maxObservedNowMs?: number | undefined;
+  readonly balanceMinorUnits: number;
+  readonly pricingVersion: number;
+  readonly historySeq: number;
+  readonly vehicles: readonly VehicleRef[];
+  readonly sessions: readonly SandboxPersistedSessionRecord[];
+  readonly receipts: readonly ParkingReceipt[];
+  readonly receiptsByTicketRef: readonly (readonly [string, string])[];
+  readonly executedByProviderRef: readonly SandboxPersistedExecutedRecord[];
+  readonly notices: readonly SandboxPersistedNoticeRecord[];
+  readonly pendingRecharges: readonly PendingRechargeSnapshot[];
+  readonly history: readonly SandboxPersistedHistoryRecord[];
+}
+
 export interface SandboxOpsOptions {
   readonly id?: string | undefined;
   readonly cityId?: string | undefined;
@@ -115,6 +162,8 @@ export interface SandboxOpsOptions {
   readonly initialVehicles?: readonly VehicleRef[] | undefined;
   readonly freeSpaces?: readonly FreeSpace[] | undefined;
   readonly initialNotices?: readonly ParkingNotice[] | undefined;
+  readonly initialState?: SandboxOpsStateSnapshot | undefined;
+  readonly onStateChange?: ((snapshot: SandboxOpsStateSnapshot) => void) | undefined;
 }
 
 interface InternalFaultRule {
@@ -579,12 +628,16 @@ export class SandboxOpsProvider implements ParkingProvider {
   private readonly quoteTtlSeconds: number;
   private readonly zonesByCode: Map<string, SandboxZoneTariffConfig>;
   private readonly freeSpaces: readonly FreeSpace[];
+  private readonly onStateChange?:
+    | ((snapshot: SandboxOpsStateSnapshot) => void)
+    | undefined;
 
   private maxObservedNowMs: number;
   private balanceMinorUnits: number;
   private pricingVersion = 1;
   private historySeq = 0;
   private inMutation = false;
+  private stateDirty = false;
   private vehicles: VehicleRef[] = [];
 
   private readonly preparedOps = new Map<string, PreparedRecord>();
@@ -650,27 +703,40 @@ export class SandboxOpsProvider implements ParkingProvider {
       cloneValue(parseInput(freeSpaceSchema, space, 'freeSpace')),
     );
 
-    const rawNotices =
-      options.initialNotices ?? createDefaultZaragozaNotices(this.maxObservedNowMs);
-    for (const rawNotice of rawNotices) {
-      const parsedNotice = parseInput(parkingNoticeSchema, rawNotice, 'parkingNotice');
-      if (normalizePlate(parsedNotice.vehicle.plate).length === 0) {
-        throw new SdkError(
-          'VALIDATION_ERROR',
-          `Notice "${parsedNotice.noticeRef}" vehicle plate must be alphanumeric`,
-        );
+    this.onStateChange = options.onStateChange;
+
+    if (options.initialState !== undefined) {
+      this.hydrateState(options.initialState);
+      this.expireElapsedSessionsAt(this.maxObservedNowMs);
+      this.flushStateChangeIfDirty();
+    } else {
+      const rawNotices =
+        options.initialNotices ?? createDefaultZaragozaNotices(this.maxObservedNowMs);
+      for (const rawNotice of rawNotices) {
+        const parsedNotice = parseInput(parkingNoticeSchema, rawNotice, 'parkingNotice');
+        if (normalizePlate(parsedNotice.vehicle.plate).length === 0) {
+          throw new SdkError(
+            'VALIDATION_ERROR',
+            `Notice "${parsedNotice.noticeRef}" vehicle plate must be alphanumeric`,
+          );
+        }
+        if (this.notices.has(parsedNotice.noticeRef)) {
+          throw new SdkError(
+            'VALIDATION_ERROR',
+            `Duplicate noticeRef "${parsedNotice.noticeRef}"`,
+          );
+        }
+        this.notices.set(parsedNotice.noticeRef, {
+          notice: cloneValue(parsedNotice),
+          cancelled: false,
+        });
       }
-      if (this.notices.has(parsedNotice.noticeRef)) {
-        throw new SdkError(
-          'VALIDATION_ERROR',
-          `Duplicate noticeRef "${parsedNotice.noticeRef}"`,
-        );
-      }
-      this.notices.set(parsedNotice.noticeRef, {
-        notice: cloneValue(parsedNotice),
-        cancelled: false,
-      });
     }
+  }
+
+  exportState(): SandboxOpsStateSnapshot {
+    this.assertNotInMutation();
+    return this.buildStateSnapshot();
   }
 
   injectFault(rule: SandboxFaultRule): void {
@@ -734,6 +800,8 @@ export class SandboxOpsProvider implements ParkingProvider {
   bumpPricingVersion(): void {
     this.assertNotInMutation();
     this.pricingVersion += 1;
+    this.stateDirty = true;
+    this.flushStateChangeIfDirty();
   }
 
   getCallCounts(): Readonly<Record<SandboxOperationTarget, number>> {
@@ -800,6 +868,7 @@ export class SandboxOpsProvider implements ParkingProvider {
       record.completed = true;
       this.balanceMinorUnits = newBalance;
       this.appendHistory(nowMs, historyEntry);
+      this.stateDirty = true;
 
       return eur(this.balanceMinorUnits);
     });
@@ -903,6 +972,7 @@ export class SandboxOpsProvider implements ParkingProvider {
       if (preFault !== undefined) {
         if (preFault.kind === 'price-changed') {
           this.pricingVersion += 1;
+          this.stateDirty = true;
           if (record !== undefined) {
             record.expired = true;
           }
@@ -1053,6 +1123,7 @@ export class SandboxOpsProvider implements ParkingProvider {
     this.callCounts.getActiveSessions += 1;
     const nowMs = this.effectiveNowMs();
     this.expireElapsedSessionsAt(nowMs);
+    this.flushStateChangeIfDirty();
 
     this.throwIfPreFault('getActiveSessions');
 
@@ -1091,6 +1162,7 @@ export class SandboxOpsProvider implements ParkingProvider {
     this.callCounts.getHistory += 1;
     const nowMs = this.effectiveNowMs();
     this.expireElapsedSessionsAt(nowMs);
+    this.flushStateChangeIfDirty();
 
     this.throwIfPreFault('getHistory');
 
@@ -1139,6 +1211,7 @@ export class SandboxOpsProvider implements ParkingProvider {
     this.callCounts.lookupOperation += 1;
     const nowMs = this.effectiveNowMs();
     this.expireElapsedSessionsAt(nowMs);
+    this.flushStateChangeIfDirty();
 
     const preFaultOutcome = this.evaluatePreFaultOutcome('lookupOperation');
     if (preFaultOutcome !== undefined) {
@@ -1184,6 +1257,7 @@ export class SandboxOpsProvider implements ParkingProvider {
 
     this.callCounts.getReceipt += 1;
     this.expireElapsedSessionsAt(this.effectiveNowMs());
+    this.flushStateChangeIfDirty();
 
     this.throwIfPreFault('getReceipt');
 
@@ -1217,6 +1291,7 @@ export class SandboxOpsProvider implements ParkingProvider {
     this.assertNotInMutation();
     this.callCounts.getBalance += 1;
     this.expireElapsedSessionsAt(this.effectiveNowMs());
+    this.flushStateChangeIfDirty();
 
     this.throwIfPreFault('getBalance');
     return eur(this.balanceMinorUnits);
@@ -1280,6 +1355,7 @@ export class SandboxOpsProvider implements ParkingProvider {
         createdAt: nowIso,
         completed: false,
       });
+      this.stateDirty = true;
 
       const postFault = this.consumeFault('startRecharge', 'post');
       if (postFault !== undefined) {
@@ -1336,6 +1412,7 @@ export class SandboxOpsProvider implements ParkingProvider {
       }
 
       this.vehicles = deduplicated;
+      this.stateDirty = true;
 
       const postFault = this.consumeFault('syncProviderVehicles', 'post');
       if (postFault !== undefined) {
@@ -1947,6 +2024,7 @@ export class SandboxOpsProvider implements ParkingProvider {
     this.executedByProviderRef.set(opRef, executedRecord);
     this.appendHistory(nowMs, historyEntry);
     record.consumed = true;
+    this.stateDirty = true;
 
     return {
       kind: 'confirmed',
@@ -2085,6 +2163,7 @@ export class SandboxOpsProvider implements ParkingProvider {
     this.executedByProviderRef.set(opRef, executedRecord);
     this.appendHistory(nowMs, historyEntry);
     record.consumed = true;
+    this.stateDirty = true;
 
     return {
       kind: 'confirmed',
@@ -2225,6 +2304,7 @@ export class SandboxOpsProvider implements ParkingProvider {
     this.executedByProviderRef.set(opRef, executedRecord);
     this.appendHistory(nowMs, historyEntry);
     record.consumed = true;
+    this.stateDirty = true;
 
     return {
       kind: 'confirmed',
@@ -2327,6 +2407,7 @@ export class SandboxOpsProvider implements ParkingProvider {
     this.executedByProviderRef.set(opRef, executedRecord);
     this.appendHistory(nowMs, historyEntry);
     record.consumed = true;
+    this.stateDirty = true;
 
     return {
       kind: 'confirmed',
@@ -2350,7 +2431,346 @@ export class SandboxOpsProvider implements ParkingProvider {
     try {
       return fn();
     } finally {
+      const shouldNotify = this.stateDirty;
+      this.stateDirty = false;
       this.inMutation = false;
+      if (shouldNotify) {
+        this.emitStateChangeSafely();
+      }
+    }
+  }
+
+  private flushStateChangeIfDirty(): void {
+    if (!this.stateDirty || this.inMutation) {
+      return;
+    }
+    this.stateDirty = false;
+    this.emitStateChangeSafely();
+  }
+
+  private emitStateChangeSafely(): void {
+    if (this.onStateChange === undefined) {
+      return;
+    }
+    try {
+      this.onStateChange(this.buildStateSnapshot());
+    } catch {
+      // No propagar errores de persistencia de snapshot fuera del proveedor.
+    }
+  }
+
+  private buildStateSnapshot(): SandboxOpsStateSnapshot {
+    return {
+      version: 1,
+      maxObservedNowMs: this.maxObservedNowMs,
+      balanceMinorUnits: this.balanceMinorUnits,
+      pricingVersion: this.pricingVersion,
+      historySeq: this.historySeq,
+      vehicles: this.vehicles.map((vehicle) => cloneValue(vehicle)),
+      sessions: [...this.sessions.values()].map((state) => ({
+        session: cloneValue(state.session),
+        zoneCode: state.zoneConfig.zoneCode,
+        tariffRef: state.tariff.tariffRef,
+        paidMinorUnits: state.paidMinorUnits,
+        paymentRef: state.paymentRef,
+        receiptId: state.receiptId,
+      })),
+      receipts: [...this.receipts.values()].map((receipt) => cloneValue(receipt)),
+      receiptsByTicketRef: [...this.receiptsByTicketRef.entries()],
+      executedByProviderRef: [...this.executedByProviderRef.values()].map((rec) => ({
+        providerRef: rec.providerRef,
+        intentKind: rec.intentKind,
+        ...(rec.vehicle !== undefined ? { vehicle: cloneValue(rec.vehicle) } : {}),
+        ...(rec.sessionSnapshot !== undefined
+          ? { sessionSnapshot: cloneValue(rec.sessionSnapshot) }
+          : {}),
+        ...(rec.receiptSnapshot !== undefined
+          ? { receiptSnapshot: cloneValue(rec.receiptSnapshot) }
+          : {}),
+      })),
+      notices: [...this.notices.values()].map((rec) => ({
+        notice: cloneValue(rec.notice),
+        cancelled: rec.cancelled,
+      })),
+      pendingRecharges: this.getPendingRecharges(),
+      history: this.history.map((rec) => ({
+        seq: rec.seq,
+        occurredAtMs: rec.occurredAtMs,
+        entry: cloneValue(rec.entry),
+      })),
+    };
+  }
+
+  private hydrateState(snapshot: SandboxOpsStateSnapshot): void {
+    if (
+      typeof snapshot !== 'object' ||
+      snapshot === null ||
+      snapshot.version !== 1
+    ) {
+      throw new SdkError('VALIDATION_ERROR', 'Invalid SandboxOpsProvider initialState version');
+    }
+
+    if (snapshot.maxObservedNowMs !== undefined) {
+      if (!Number.isSafeInteger(snapshot.maxObservedNowMs)) {
+        throw new SdkError(
+          'VALIDATION_ERROR',
+          'initialState.maxObservedNowMs must be a safe integer',
+        );
+      }
+      formatValidIsoFromMs(snapshot.maxObservedNowMs, 'initialState.maxObservedNowMs');
+      if (snapshot.maxObservedNowMs > this.maxObservedNowMs) {
+        this.maxObservedNowMs = snapshot.maxObservedNowMs;
+      }
+    }
+
+    if (!Number.isSafeInteger(snapshot.balanceMinorUnits) || snapshot.balanceMinorUnits < 0) {
+      throw new SdkError(
+        'VALIDATION_ERROR',
+        'initialState.balanceMinorUnits must be a non-negative safe integer',
+      );
+    }
+    if (!Number.isSafeInteger(snapshot.pricingVersion) || snapshot.pricingVersion <= 0) {
+      throw new SdkError(
+        'VALIDATION_ERROR',
+        'initialState.pricingVersion must be a positive safe integer',
+      );
+    }
+    if (!Number.isSafeInteger(snapshot.historySeq) || snapshot.historySeq < 0) {
+      throw new SdkError(
+        'VALIDATION_ERROR',
+        'initialState.historySeq must be a non-negative safe integer',
+      );
+    }
+    if (
+      !Array.isArray(snapshot.vehicles) ||
+      !Array.isArray(snapshot.sessions) ||
+      !Array.isArray(snapshot.receipts) ||
+      !Array.isArray(snapshot.receiptsByTicketRef) ||
+      !Array.isArray(snapshot.executedByProviderRef) ||
+      !Array.isArray(snapshot.notices) ||
+      !Array.isArray(snapshot.pendingRecharges) ||
+      !Array.isArray(snapshot.history)
+    ) {
+      throw new SdkError('VALIDATION_ERROR', 'initialState collections must be arrays');
+    }
+
+    this.balanceMinorUnits = snapshot.balanceMinorUnits;
+    this.pricingVersion = snapshot.pricingVersion;
+    this.historySeq = snapshot.historySeq;
+    this.vehicles = this.deduplicateVehicles(snapshot.vehicles);
+
+    for (const rawReceipt of snapshot.receipts) {
+      const receipt = parseInput(parkingReceiptSchema, rawReceipt, 'initialState.receipt');
+      if (this.receipts.has(receipt.receiptId)) {
+        throw new SdkError('VALIDATION_ERROR', `Duplicate receiptId "${receipt.receiptId}"`);
+      }
+      this.receipts.set(receipt.receiptId, cloneValue(receipt));
+    }
+
+    for (const entry of snapshot.receiptsByTicketRef) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== 'string' ||
+        entry[0].trim().length === 0 ||
+        typeof entry[1] !== 'string' ||
+        !this.receipts.has(entry[1])
+      ) {
+        throw new SdkError('VALIDATION_ERROR', 'Invalid initialState.receiptsByTicketRef entry');
+      }
+      this.receiptsByTicketRef.set(entry[0], entry[1]);
+    }
+
+    for (const rawSessionRec of snapshot.sessions) {
+      if (typeof rawSessionRec !== 'object' || rawSessionRec === null) {
+        throw new SdkError('VALIDATION_ERROR', 'Invalid initialState.sessions entry');
+      }
+      const session = parseInput(
+        parkingSessionSchema,
+        rawSessionRec.session,
+        'initialState.session',
+      );
+      if (session.cityId !== this.cityId || session.providerId !== this.id) {
+        throw new SdkError(
+          'VALIDATION_ERROR',
+          `Hydrated session "${session.id}" does not belong to "${this.id}" / "${this.cityId}"`,
+        );
+      }
+      if (this.sessions.has(session.id)) {
+        throw new SdkError('VALIDATION_ERROR', `Duplicate session id "${session.id}"`);
+      }
+      const zoneConfig =
+        typeof rawSessionRec.zoneCode === 'string'
+          ? this.zonesByCode.get(rawSessionRec.zoneCode.trim().toUpperCase())
+          : undefined;
+      if (zoneConfig === undefined) {
+        throw new SdkError(
+          'VALIDATION_ERROR',
+          `Unknown zoneCode "${String(rawSessionRec.zoneCode)}" in initialState`,
+        );
+      }
+      const tariff = zoneConfig.tariffs.find((t) => t.tariffRef === rawSessionRec.tariffRef);
+      if (tariff === undefined) {
+        throw new SdkError(
+          'VALIDATION_ERROR',
+          `Unknown tariffRef "${String(rawSessionRec.tariffRef)}" in initialState`,
+        );
+      }
+      if (
+        !Number.isSafeInteger(rawSessionRec.paidMinorUnits) ||
+        rawSessionRec.paidMinorUnits < 0 ||
+        typeof rawSessionRec.paymentRef !== 'string' ||
+        rawSessionRec.paymentRef.trim().length === 0 ||
+        typeof rawSessionRec.receiptId !== 'string' ||
+        !this.receipts.has(rawSessionRec.receiptId)
+      ) {
+        throw new SdkError(
+          'VALIDATION_ERROR',
+          `Invalid payment or receipt metadata for session "${session.id}"`,
+        );
+      }
+      if (session.providerTicketRef !== undefined) {
+        if (this.sessionsByTicketRef.has(session.providerTicketRef)) {
+          throw new SdkError(
+            'VALIDATION_ERROR',
+            `Duplicate providerTicketRef "${session.providerTicketRef}" in initialState`,
+          );
+        }
+        this.sessionsByTicketRef.set(session.providerTicketRef, session.id);
+      }
+      this.sessions.set(session.id, {
+        session: cloneValue(session),
+        zoneConfig,
+        tariff,
+        paidMinorUnits: rawSessionRec.paidMinorUnits,
+        paymentRef: rawSessionRec.paymentRef,
+        receiptId: rawSessionRec.receiptId,
+      });
+    }
+
+    const validIntentKinds: ReadonlySet<string> = new Set([
+      'start',
+      'extend',
+      'stop',
+      'cancel-notice',
+    ]);
+    for (const rawExecuted of snapshot.executedByProviderRef) {
+      if (
+        typeof rawExecuted !== 'object' ||
+        rawExecuted === null ||
+        typeof rawExecuted.providerRef !== 'string' ||
+        rawExecuted.providerRef.trim().length === 0 ||
+        !validIntentKinds.has(rawExecuted.intentKind) ||
+        this.executedByProviderRef.has(rawExecuted.providerRef)
+      ) {
+        throw new SdkError('VALIDATION_ERROR', 'Invalid initialState.executedByProviderRef entry');
+      }
+      const vehicle =
+        rawExecuted.vehicle !== undefined ? validateVehicle(rawExecuted.vehicle) : undefined;
+      const sessionSnapshot =
+        rawExecuted.sessionSnapshot !== undefined
+          ? cloneValue(
+              parseInput(
+                parkingSessionSchema,
+                rawExecuted.sessionSnapshot,
+                'initialState.executedSession',
+              ),
+            )
+          : undefined;
+      const receiptSnapshot =
+        rawExecuted.receiptSnapshot !== undefined
+          ? cloneValue(
+              parseInput(
+                parkingReceiptSchema,
+                rawExecuted.receiptSnapshot,
+                'initialState.executedReceipt',
+              ),
+            )
+          : undefined;
+      this.executedByProviderRef.set(rawExecuted.providerRef, {
+        providerRef: rawExecuted.providerRef,
+        intentKind: rawExecuted.intentKind,
+        ...(vehicle !== undefined ? { vehicle: cloneValue(vehicle) } : {}),
+        ...(sessionSnapshot !== undefined ? { sessionSnapshot } : {}),
+        ...(receiptSnapshot !== undefined ? { receiptSnapshot } : {}),
+      });
+    }
+
+    for (const rawNoticeRec of snapshot.notices) {
+      if (
+        typeof rawNoticeRec !== 'object' ||
+        rawNoticeRec === null ||
+        typeof rawNoticeRec.cancelled !== 'boolean'
+      ) {
+        throw new SdkError('VALIDATION_ERROR', 'Invalid initialState.notices entry');
+      }
+      const notice = parseInput(parkingNoticeSchema, rawNoticeRec.notice, 'initialState.notice');
+      if (normalizePlate(notice.vehicle.plate).length === 0) {
+        throw new SdkError(
+          'VALIDATION_ERROR',
+          `Notice "${notice.noticeRef}" vehicle plate must be alphanumeric`,
+        );
+      }
+      if (this.notices.has(notice.noticeRef)) {
+        throw new SdkError('VALIDATION_ERROR', `Duplicate noticeRef "${notice.noticeRef}"`);
+      }
+      this.notices.set(notice.noticeRef, {
+        notice: cloneValue(notice),
+        cancelled: rawNoticeRec.cancelled,
+      });
+    }
+
+    for (const rawRecharge of snapshot.pendingRecharges) {
+      if (
+        typeof rawRecharge !== 'object' ||
+        rawRecharge === null ||
+        typeof rawRecharge.orderRef !== 'string' ||
+        rawRecharge.orderRef.trim().length === 0 ||
+        typeof rawRecharge.completed !== 'boolean' ||
+        this.pendingRecharges.has(rawRecharge.orderRef)
+      ) {
+        throw new SdkError('VALIDATION_ERROR', 'Invalid initialState.pendingRecharges entry');
+      }
+      const amount = parseInput(moneySchema, rawRecharge.amount, 'initialState.rechargeAmount');
+      if (amount.minorUnits <= 0) {
+        throw new SdkError('VALIDATION_ERROR', 'Recharge amount must be positive');
+      }
+      const createdAt = parseInput(
+        isoDateTimeSchema,
+        rawRecharge.createdAt,
+        'initialState.rechargeCreatedAt',
+      );
+      this.pendingRecharges.set(rawRecharge.orderRef, {
+        orderRef: rawRecharge.orderRef,
+        amount: cloneValue(amount),
+        createdAt,
+        completed: rawRecharge.completed,
+      });
+    }
+
+    for (const rawHist of snapshot.history) {
+      if (
+        typeof rawHist !== 'object' ||
+        rawHist === null ||
+        !Number.isSafeInteger(rawHist.seq) ||
+        rawHist.seq <= 0 ||
+        !Number.isFinite(rawHist.occurredAtMs)
+      ) {
+        throw new SdkError('VALIDATION_ERROR', 'Invalid initialState.history entry');
+      }
+      const entry = parseInput(historyEntrySchema, rawHist.entry, 'initialState.historyEntry');
+      if (this.historyIds.has(entry.id)) {
+        throw new SdkError('VALIDATION_ERROR', `Duplicate history id "${entry.id}"`);
+      }
+      if (rawHist.seq > this.historySeq) {
+        this.historySeq = rawHist.seq;
+      }
+      this.historyIds.add(entry.id);
+      this.history.push({
+        seq: rawHist.seq,
+        occurredAtMs: Math.trunc(rawHist.occurredAtMs),
+        entry: cloneValue(entry),
+      });
     }
   }
 
@@ -2401,6 +2821,7 @@ export class SandboxOpsProvider implements ParkingProvider {
           extensionPermitted: false,
           lastSyncedAt: maxIso(state.session.lastSyncedAt, nowIso),
         };
+        this.stateDirty = true;
       }
     }
   }

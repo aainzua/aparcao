@@ -3,13 +3,21 @@ import { colors, radii, spacing } from '../theme';
 
 export type DemoBannerProps = {
   title?: string;
+  compact?: boolean;
 };
 
-export function DemoBanner({ title = 'Entorno demo (Sandbox)' }: DemoBannerProps) {
+export function DemoBanner({
+  title = 'Entorno demo (Sandbox)',
+  compact = false,
+}: DemoBannerProps) {
   return (
-    <View style={styles.container} accessibilityRole="text">
-      <Text style={styles.title}>{title}</Text>
-      <Text style={styles.message}>
+    <View
+      style={[styles.container, compact && styles.containerCompact]}
+      accessibilityRole="alert"
+      accessibilityLabel={`${title}. Simulación: no genera un ticket válido ni autoriza el estacionamiento.`}
+    >
+      <Text style={[styles.title, compact && styles.titleCompact]}>{title}</Text>
+      <Text style={[styles.message, compact && styles.messageCompact]}>
         Simulación: no genera un ticket válido ni autoriza el estacionamiento.
       </Text>
     </View>
@@ -25,13 +33,25 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     gap: spacing.xs,
   },
+  containerCompact: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    gap: 2,
+  },
   title: {
     fontSize: 13,
     fontWeight: '700',
     color: colors.warningTitle,
   },
+  titleCompact: {
+    fontSize: 12,
+  },
   message: {
     fontSize: 13,
     color: colors.warningText,
+  },
+  messageCompact: {
+    fontSize: 12,
+    lineHeight: 16,
   },
 });

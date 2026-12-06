@@ -716,7 +716,7 @@ Medir por proveedor, ciudad y entorno (`demo` / `dev-real` / `prod-real`) sin en
 - [x] **S1-04:** implementar puertos (`Clock`, `OperationStore` SQLite, `SecureTokenStore`, `HttpTransport`), `ProviderRegistry` y `ProviderResolver`.
 - [x] **S1-05:** implementar `sandbox-ops` con zonas ficticias de Zaragoza, tramos `− / +`, saldo prepago ficticio, `STOP_PREVIEW` con reembolso, plazas libres y multas ficticias.
 - [x] **S1-06:** persistir intención y sesión en SQLite, bloquear dobles pulsaciones y probar recuperación tras reinicio y timeout sin `idempotencyKey` nativa.
-- [ ] **S1-07:** construir la pantalla demo Map-first + Bottom Sheet siguiendo [concepto.svg](./concepto.svg): zona (`ESRO`), matrícula (`Cambiar`), stepper `− 1 h 00 min +` con precio en vivo, saldo ficticio, CTA `Aparcar ahora`, transición a sesión activa (`Ampliar` / `Parar` con reembolso) y banner claro de simulación.
+- [x] **S1-07:** construir la pantalla demo Map-first + Bottom Sheet siguiendo [concepto.svg](./concepto.svg): zona (`ESRO`), matrícula (`Cambiar`), stepper `− 1 h 00 min +` con precio en vivo, saldo ficticio, CTA `Aparcar ahora`, transición a sesión activa (`Ampliar` / `Parar` con reembolso) y banner claro de simulación.
 - [ ] **S1-08:** escribir pruebas de éxito, rechazo, saldo insuficiente y timeout posterior a ejecución (sin duplicar sesión).
 - [ ] **S1-09:** configurar CI (lint, typecheck, unit tests y escaneo de secretos).
 - [ ] **S1-10:** README con arranque local, arquitectura y ejecución del SDK sin servidor.

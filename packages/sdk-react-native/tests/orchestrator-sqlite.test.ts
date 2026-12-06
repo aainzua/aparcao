@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   MutableClock,
   ProviderRegistry,
+  RandomIdGenerator,
   SdkError,
   SequentialIdGenerator,
   createParkingClient,
@@ -15,12 +16,15 @@ import {
 } from '@aparcao/parking-sdk';
 import {
   DEFAULT_ZARAGOZA_VEHICLE,
+  SANDBOX_OPS_PROVIDER_ID,
   SandboxOpsProvider,
   ZARAGOZA_CITY_ID,
   createSandboxOpsBinding,
+  type SandboxOpsStateSnapshot,
 } from '@aparcao/provider-sandbox';
 import {
   ExpoSqliteOperationStore,
+  SqliteSandboxStateStore,
   type SqliteDriver,
   type SqliteExecutor,
   type SqliteParam,
@@ -1178,5 +1182,455 @@ describe('@aparcao/sdk-react-native SQLite orchestrator end-to-end', () => {
 
     db1.close();
     db2.close();
+  });
+
+  it('persists active and ended tickets across native restarts using SqliteSandboxStateStore without losing active tickets or colliding on IDs', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aparcao-restart-reg-'));
+    tempDirs.push(tmpDir);
+    const opsDbPath = path.join(tmpDir, 'aparcao-demo.db');
+    const stateDbPath = path.join(tmpDir, 'aparcao-sandbox-state.db');
+
+    const clock = new MutableClock('2026-12-06T10:00:00.000Z');
+
+    // Launch 1: start an active ticket and flush real SqliteSandboxStateStore
+    const opsDb1 = trackDb(new DatabaseSync(opsDbPath));
+    const stateDb1 = trackDb(new DatabaseSync(stateDbPath));
+    const store1 = new ExpoSqliteOperationStore(createNodeSqliteDriver(opsDb1));
+    const stateStore1 = new SqliteSandboxStateStore(createNodeSqliteDriver(stateDb1));
+    await Promise.all([store1.initialize(), stateStore1.initialize()]);
+
+    const sandbox1 = new SandboxOpsProvider({
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      initialBalanceMinorUnits: 1500,
+      onStateChange: (snapshot) => {
+        stateStore1
+          .enqueueSave(SANDBOX_OPS_PROVIDER_ID, snapshot)
+          .catch(() => undefined);
+      },
+    });
+    const reg1 = new ProviderRegistry();
+    reg1.registerParkingProvider(sandbox1);
+    const client1 = createParkingClient({
+      registry: reg1,
+      operationStore: store1,
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      environment: 'demo',
+      bindings: [createSandboxOpsBinding()],
+    });
+
+    const startRes1 = await client1.startParking({
+      cityId: ZARAGOZA_CITY_ID,
+      zoneRef: 'ESRO',
+      durationSeconds: 3600,
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(startRes1.outcome.kind).toBe('confirmed');
+    if (startRes1.outcome.kind !== 'confirmed' || !startRes1.outcome.session) {
+      throw new Error('Expected confirmed start in launch 1');
+    }
+    const firstSessionId = startRes1.outcome.session.id;
+    const firstTicketRef = startRes1.outcome.session.providerTicketRef!;
+    await stateStore1.flush();
+
+    opsDb1.close();
+    stateDb1.close();
+
+    // Launch 2: reopen SQLite + rehydrate via real SqliteSandboxStateStore -> active ticket survives and can be extended & stopped
+    const opsDb2 = trackDb(new DatabaseSync(opsDbPath));
+    const stateDb2 = trackDb(new DatabaseSync(stateDbPath));
+    const store2 = new ExpoSqliteOperationStore(createNodeSqliteDriver(opsDb2));
+    const stateStore2 = new SqliteSandboxStateStore(createNodeSqliteDriver(stateDb2));
+    await Promise.all([store2.initialize(), stateStore2.initialize()]);
+
+    const loaded2 = await stateStore2.load<SandboxOpsStateSnapshot>(
+      SANDBOX_OPS_PROVIDER_ID,
+    );
+    expect(loaded2).not.toBeNull();
+
+    const sandbox2 = new SandboxOpsProvider({
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      initialState: loaded2 ?? undefined,
+      onStateChange: (snapshot) => {
+        stateStore2
+          .enqueueSave(SANDBOX_OPS_PROVIDER_ID, snapshot)
+          .catch(() => undefined);
+      },
+    });
+    const reg2 = new ProviderRegistry();
+    reg2.registerParkingProvider(sandbox2);
+    const client2 = createParkingClient({
+      registry: reg2,
+      operationStore: store2,
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      environment: 'demo',
+      bindings: [createSandboxOpsBinding()],
+    });
+
+    expect(await client2.recoverPendingOperations()).toEqual([]);
+    const activeAfterRestart = await client2.getActiveSessions({
+      cityId: ZARAGOZA_CITY_ID,
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(activeAfterRestart).toHaveLength(1);
+    expect(activeAfterRestart[0]?.id).toBe(firstSessionId);
+    expect(await client2.getBalance({ cityId: ZARAGOZA_CITY_ID })).toEqual({
+      minorUnits: 1380,
+      currency: 'EUR',
+    });
+
+    const extendRes = await client2.extendParking({
+      cityId: ZARAGOZA_CITY_ID,
+      ticketRef: firstTicketRef,
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+      durationSeconds: 900,
+    });
+    expect(extendRes.outcome.kind).toBe('confirmed');
+
+    clock.advanceBySeconds(900);
+    const stopRes = await client2.stopParking({
+      cityId: ZARAGOZA_CITY_ID,
+      ticketRef: firstTicketRef,
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(stopRes.outcome.kind).toBe('confirmed');
+    await stateStore2.flush();
+
+    opsDb2.close();
+    stateDb2.close();
+
+    // Launch 3: ENDED ticket in SQLite + rehydrated sandbox -> new purchase succeeds without ID collision or CONFLICT
+    const opsDb3 = trackDb(new DatabaseSync(opsDbPath));
+    const stateDb3 = trackDb(new DatabaseSync(stateDbPath));
+    const store3 = new ExpoSqliteOperationStore(createNodeSqliteDriver(opsDb3));
+    const stateStore3 = new SqliteSandboxStateStore(createNodeSqliteDriver(stateDb3));
+    await Promise.all([store3.initialize(), stateStore3.initialize()]);
+
+    const loaded3 = await stateStore3.load<SandboxOpsStateSnapshot>(
+      SANDBOX_OPS_PROVIDER_ID,
+    );
+    const sandbox3 = new SandboxOpsProvider({
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      initialState: loaded3 ?? undefined,
+      onStateChange: (snapshot) => {
+        stateStore3
+          .enqueueSave(SANDBOX_OPS_PROVIDER_ID, snapshot)
+          .catch(() => undefined);
+      },
+    });
+    const reg3 = new ProviderRegistry();
+    reg3.registerParkingProvider(sandbox3);
+    const client3 = createParkingClient({
+      registry: reg3,
+      operationStore: store3,
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      environment: 'demo',
+      bindings: [createSandboxOpsBinding()],
+    });
+
+    await client3.recoverPendingOperations();
+    const startRes2 = await client3.startParking({
+      cityId: ZARAGOZA_CITY_ID,
+      zoneRef: 'ESNA',
+      durationSeconds: 1800,
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(startRes2.outcome.kind).toBe('confirmed');
+    if (startRes2.outcome.kind !== 'confirmed' || !startRes2.outcome.session) {
+      throw new Error('Expected confirmed new purchase in launch 3');
+    }
+    expect(startRes2.outcome.session.id).not.toBe(firstSessionId);
+    await stateStore3.flush();
+
+    opsDb3.close();
+    stateDb3.close();
+
+    // Launch 4: ENDED ticket in SQLite + fresh sandbox (missing snapshot fallback) -> RandomIdGenerator avoids ID reuse/CONFLICT
+    const opsDb4 = trackDb(new DatabaseSync(opsDbPath));
+    const store4 = new ExpoSqliteOperationStore(createNodeSqliteDriver(opsDb4));
+    await store4.initialize();
+
+    const sandbox4 = new SandboxOpsProvider({
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      initialBalanceMinorUnits: 1500,
+    });
+    const reg4 = new ProviderRegistry();
+    reg4.registerParkingProvider(sandbox4);
+    const client4 = createParkingClient({
+      registry: reg4,
+      operationStore: store4,
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      environment: 'demo',
+      bindings: [createSandboxOpsBinding()],
+    });
+
+    await client4.recoverPendingOperations();
+    const startRes3 = await client4.startParking({
+      cityId: ZARAGOZA_CITY_ID,
+      zoneRef: 'ESRO',
+      durationSeconds: 1800,
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(startRes3.outcome.kind).toBe('confirmed');
+    if (startRes3.outcome.kind !== 'confirmed' || !startRes3.outcome.session) {
+      throw new Error('Expected confirmed purchase in launch 4 without CONFLICT');
+    }
+    expect(startRes3.outcome.session.id).not.toBe(firstSessionId);
+    expect(startRes3.outcome.session.id).not.toBe(startRes2.outcome.session.id);
+
+    opsDb4.close();
+  });
+
+  it('rejects flush() when a SQLite sandbox state write fails and recovers on a subsequent flush() once writes succeed', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aparcao-state-fail-'));
+    tempDirs.push(tmpDir);
+    const stateDbPath = path.join(tmpDir, 'aparcao-sandbox-state.db');
+
+    const db1 = trackDb(new DatabaseSync(stateDbPath));
+    const baseDriver = createNodeSqliteDriver(db1);
+    let failWrites = false;
+
+    const faultDriver: SqliteDriver = {
+      ...baseDriver,
+      runAsync: async (source: string, params: SqliteParam[]) => {
+        if (failWrites && source.includes('INSERT INTO sandbox_ops_state')) {
+          throw new Error('Simulated disk I/O error during sandbox state save');
+        }
+        return baseDriver.runAsync(source, params);
+      },
+      withTransactionAsync: baseDriver.withTransactionAsync,
+      withExclusiveTransactionAsync: async (
+        task: (txn: SqliteExecutor) => Promise<void>,
+      ) => {
+        const wrappedTxn: SqliteExecutor = {
+          ...baseDriver,
+          runAsync: async (source: string, params: SqliteParam[]) => {
+            if (failWrites && source.includes('INSERT INTO sandbox_ops_state')) {
+              throw new Error('Simulated disk I/O error during sandbox state save');
+            }
+            return baseDriver.runAsync(source, params);
+          },
+        };
+        await baseDriver.withTransactionAsync(() => task(wrappedTxn));
+      },
+    };
+
+    const stateStore = new SqliteSandboxStateStore(faultDriver);
+    await stateStore.initialize();
+
+    const clock = new MutableClock('2026-12-06T10:00:00.000Z');
+    const sandbox = new SandboxOpsProvider({
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      initialBalanceMinorUnits: 1500,
+      onStateChange: (snapshot) => {
+        stateStore
+          .enqueueSave(SANDBOX_OPS_PROVIDER_ID, snapshot)
+          .catch(() => undefined);
+      },
+    });
+    const reg = new ProviderRegistry();
+    reg.registerParkingProvider(sandbox);
+    const client = createParkingClient({
+      registry: reg,
+      operationStore: new ExpoSqliteOperationStore(
+        createNodeSqliteDriver(trackDb(new DatabaseSync(':memory:'))),
+      ),
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      environment: 'demo',
+      bindings: [createSandboxOpsBinding()],
+    });
+    await (
+      client.orchestrator as unknown as {
+        operationStore: ExpoSqliteOperationStore;
+      }
+    ).operationStore.initialize();
+
+    // Persist initial state cleanly (balance 1380 after 120c start)
+    const start1 = await client.startParking({
+      cityId: ZARAGOZA_CITY_ID,
+      zoneRef: 'ESRO',
+      durationSeconds: 3600,
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(start1.outcome.kind).toBe('confirmed');
+    await stateStore.flush();
+
+    // Inject write failure during stop -> flush() MUST reject rather than silently succeeding
+    failWrites = true;
+    const stopRes = await client.stopParking({
+      cityId: ZARAGOZA_CITY_ID,
+      ticketRef:
+        start1.outcome.kind === 'confirmed'
+          ? start1.outcome.session!.providerTicketRef!
+          : '',
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(stopRes.outcome.kind).toBe('confirmed');
+
+    await expect(stateStore.flush()).rejects.toMatchObject({ code: 'CONFLICT' });
+
+    // A fresh reader before recovery still sees the older persisted snapshot (1380)
+    const dbReaderBefore = trackDb(new DatabaseSync(stateDbPath));
+    const readerBefore = new SqliteSandboxStateStore(createNodeSqliteDriver(dbReaderBefore));
+    const snapBefore = await readerBefore.load<SandboxOpsStateSnapshot>(
+      SANDBOX_OPS_PROVIDER_ID,
+    );
+    expect(snapBefore?.balanceMinorUnits).toBe(1380);
+    dbReaderBefore.close();
+
+    // Clear write failure -> subsequent flush() retries desired snapshot and persists updated balance (1500)
+    failWrites = false;
+    await stateStore.flush();
+
+    const dbReaderAfter = trackDb(new DatabaseSync(stateDbPath));
+    const readerAfter = new SqliteSandboxStateStore(createNodeSqliteDriver(dbReaderAfter));
+    const snapAfter = await readerAfter.load<SandboxOpsStateSnapshot>(
+      SANDBOX_OPS_PROVIDER_ID,
+    );
+    expect(snapAfter?.balanceMinorUnits).toBe(1500);
+    expect(snapAfter?.sessions[0]?.session.status).toBe('ENDED');
+
+    dbReaderAfter.close();
+    db1.close();
+  });
+
+  it('rejects flush() when SQLite COMMIT fails after a successful UPDATE and recovers on subsequent flush()', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aparcao-commit-fail-'));
+    tempDirs.push(tmpDir);
+    const stateDbPath = path.join(tmpDir, 'aparcao-sandbox-state.db');
+
+    const db1 = trackDb(new DatabaseSync(stateDbPath));
+    const baseDriver = createNodeSqliteDriver(db1);
+    let failNextCommit = false;
+
+    const commitFaultDriver: SqliteDriver = {
+      ...baseDriver,
+      withTransactionAsync: async (task: () => Promise<void>) => {
+        db1.exec('BEGIN');
+        try {
+          await task();
+          if (failNextCommit) {
+            throw new Error('Simulated SQLite COMMIT failure');
+          }
+          db1.exec('COMMIT');
+        } catch (error) {
+          if (db1.isTransaction) {
+            db1.exec('ROLLBACK');
+          }
+          throw error;
+        }
+      },
+      withExclusiveTransactionAsync: async (
+        task: (txn: SqliteExecutor) => Promise<void>,
+      ) => {
+        db1.exec('BEGIN');
+        try {
+          await task(baseDriver);
+          if (failNextCommit) {
+            throw new Error('Simulated SQLite COMMIT failure');
+          }
+          db1.exec('COMMIT');
+        } catch (error) {
+          if (db1.isTransaction) {
+            db1.exec('ROLLBACK');
+          }
+          throw error;
+        }
+      },
+    };
+
+    const stateStore = new SqliteSandboxStateStore(commitFaultDriver);
+    await stateStore.initialize();
+
+    const clock = new MutableClock('2026-12-06T10:00:00.000Z');
+    const sandbox = new SandboxOpsProvider({
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      initialBalanceMinorUnits: 1500,
+      onStateChange: (snapshot) => {
+        stateStore
+          .enqueueSave(SANDBOX_OPS_PROVIDER_ID, snapshot)
+          .catch(() => undefined);
+      },
+    });
+    const reg = new ProviderRegistry();
+    reg.registerParkingProvider(sandbox);
+    const opStore = new ExpoSqliteOperationStore(
+      createNodeSqliteDriver(trackDb(new DatabaseSync(':memory:'))),
+    );
+    await opStore.initialize();
+    const client = createParkingClient({
+      registry: reg,
+      operationStore: opStore,
+      clock,
+      idGenerator: new RandomIdGenerator(),
+      environment: 'demo',
+      bindings: [createSandboxOpsBinding()],
+    });
+
+    // Persist initial state (balance 1380)
+    const startRes = await client.startParking({
+      cityId: ZARAGOZA_CITY_ID,
+      zoneRef: 'ESRO',
+      durationSeconds: 3600,
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(startRes.outcome.kind).toBe('confirmed');
+    await stateStore.flush();
+
+    // Fail COMMIT on next transaction after UPDATE executes and rolls back
+    failNextCommit = true;
+    const stopRes = await client.stopParking({
+      cityId: ZARAGOZA_CITY_ID,
+      ticketRef:
+        startRes.outcome.kind === 'confirmed'
+          ? startRes.outcome.session!.providerTicketRef!
+          : '',
+      vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+    });
+    expect(stopRes.outcome.kind).toBe('confirmed');
+
+    // flush() MUST still reject (because COMMIT failed & retry also fails on COMMIT)
+    await expect(stateStore.flush()).rejects.toMatchObject({ code: 'CONFLICT' });
+
+    // Disk state was rolled back to 1380
+    const dbReaderBefore = trackDb(new DatabaseSync(stateDbPath));
+    const readerBefore = new SqliteSandboxStateStore(
+      createNodeSqliteDriver(dbReaderBefore),
+    );
+    expect(
+      (
+        await readerBefore.load<SandboxOpsStateSnapshot>(
+          SANDBOX_OPS_PROVIDER_ID,
+        )
+      )?.balanceMinorUnits,
+    ).toBe(1380);
+    dbReaderBefore.close();
+
+    // Clear commit fault -> next flush() retries and commits balance 1500
+    failNextCommit = false;
+    await stateStore.flush();
+
+    const dbReaderAfter = trackDb(new DatabaseSync(stateDbPath));
+    const readerAfter = new SqliteSandboxStateStore(
+      createNodeSqliteDriver(dbReaderAfter),
+    );
+    const snapAfter = await readerAfter.load<SandboxOpsStateSnapshot>(
+      SANDBOX_OPS_PROVIDER_ID,
+    );
+    expect(snapAfter?.balanceMinorUnits).toBe(1500);
+    expect(snapAfter?.sessions[0]?.session.status).toBe('ENDED');
+
+    dbReaderAfter.close();
+    db1.close();
   });
 });

@@ -21,3 +21,5 @@ export {
   type AssertExpoSecureStoreDriverCompatible,
   type SecureStoreDriver,
 } from './secure-token-store';
+
+export { SqliteSandboxStateStore } from './sandbox-state-store';

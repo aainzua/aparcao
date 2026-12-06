@@ -32,6 +32,7 @@ import {
   SandboxOpsProvider,
   ZARAGOZA_CITY_ID,
   createSandboxOpsBinding,
+  type SandboxOpsStateSnapshot,
 } from '../src/index';
 
 function makeCtx(overrides: Partial<Context> = {}): Context {
@@ -1237,6 +1238,124 @@ describe('SandboxOpsProvider', () => {
     ).toThrowError(SdkError);
     expect(() =>
       provider.injectFault({ kind: 'offline', target: 'getBalance', intentKind: 'start' }),
+    ).toThrowError(SdkError);
+  });
+
+  it('exports, notifies, and rehydrates full SandboxOpsProvider state safely across restarts', async () => {
+    const clock = new MutableClock('2026-12-06T10:00:00.000Z');
+    const snapshots: SandboxOpsStateSnapshot[] = [];
+    const provider1 = new SandboxOpsProvider({
+      clock,
+      initialBalanceMinorUnits: 2000,
+      onStateChange: (snapshot) => {
+        snapshots.push(snapshot);
+      },
+    });
+
+    const ctx: Context = {
+      cityId: ZARAGOZA_CITY_ID,
+      providerId: SANDBOX_OPS_PROVIDER_ID,
+      correlationId: 'corr-snap-1',
+    };
+
+    const prepStart = assertPrepared(
+      await provider1.prepare(
+        {
+          kind: 'start',
+          zoneRef: 'ESRO',
+          durationSeconds: 3600,
+          vehicle: DEFAULT_ZARAGOZA_VEHICLE,
+        },
+        ctx,
+      ),
+    );
+    const startOutcome = await provider1.confirm(
+      { prepared: prepStart },
+      {
+        ...ctx,
+        operationId: prepStart.operationId,
+        idempotencyKey: 'idem-snap-1',
+      },
+    );
+    expect(startOutcome.kind).toBe('confirmed');
+    if (startOutcome.kind !== 'confirmed' || !startOutcome.session) {
+      throw new Error('Expected confirmed start outcome');
+    }
+
+    await provider1.syncProviderVehicles(
+      [DEFAULT_ZARAGOZA_VEHICLE, { plate: '9999 ZZZ', country: 'ES' }],
+      {
+        ...ctx,
+        operationId: 'sync-1',
+        idempotencyKey: 'idem-sync-1',
+      },
+    );
+
+    const action = await provider1.startRecharge(
+      { minorUnits: 500, currency: 'EUR' },
+      {
+        ...ctx,
+        operationId: 'rech-1',
+        idempotencyKey: 'idem-rech-1',
+      },
+    );
+    if (action.kind !== 'form_post') {
+      throw new Error('Expected form_post action');
+    }
+    expect(snapshots.length).toBeGreaterThanOrEqual(3);
+
+    // Hydrate a fresh instance from the serialized JSON snapshot
+    const serialized = JSON.parse(
+      JSON.stringify(provider1.exportState()),
+    ) as SandboxOpsStateSnapshot;
+    const provider2 = new SandboxOpsProvider({
+      clock,
+      initialState: serialized,
+    });
+
+    expect(await provider2.getBalance(ctx)).toEqual({ minorUnits: 1880, currency: 'EUR' });
+    expect(await provider2.getProviderVehicles(ctx)).toHaveLength(2);
+    const active = await provider2.getActiveSessions(DEFAULT_ZARAGOZA_VEHICLE, ctx);
+    expect(active).toHaveLength(1);
+    expect(active[0]?.id).toBe(startOutcome.session.id);
+
+    const receipt = await provider2.getReceipt(
+      { providerTicketRef: startOutcome.session.providerTicketRef! },
+      ctx,
+    );
+    expect(receipt.total).toEqual({ minorUnits: 120, currency: 'EUR' });
+
+    const lookup = await provider2.lookupOperation(
+      { operationId: prepStart.operationId, providerRef: startOutcome.providerRef },
+      ctx,
+    );
+    expect(lookup.kind).toBe('confirmed');
+
+    // Completing pending recharge works seamlessly after rehydration
+    const newBal = provider2.completeSimulatedRecharge(action.fields['Ds_Order']!);
+    expect(newBal).toEqual({ minorUnits: 2380, currency: 'EUR' });
+
+    // Advancing clock past endAt in rehydrated provider expires the active ticket and emits snapshot
+    const snapshots2: SandboxOpsStateSnapshot[] = [];
+    const provider3 = new SandboxOpsProvider({
+      clock,
+      initialState: JSON.parse(JSON.stringify(provider2.exportState())) as SandboxOpsStateSnapshot,
+      onStateChange: (snap) => snapshots2.push(snap),
+    });
+    clock.advanceBySeconds(3601);
+    expect(await provider3.getActiveSessions(DEFAULT_ZARAGOZA_VEHICLE, ctx)).toEqual([]);
+    expect(snapshots2).toHaveLength(1);
+    expect(snapshots2[0]?.sessions[0]?.session.status).toBe('EXPIRED');
+
+    // Invalid snapshot is rejected deterministically
+    expect(
+      () =>
+        new SandboxOpsProvider({
+          initialState: {
+            ...serialized,
+            version: 2 as unknown as 1,
+          },
+        }),
     ).toThrowError(SdkError);
   });
 });
