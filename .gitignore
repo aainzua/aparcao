@@ -1,0 +1,39 @@
+# Binarios y secretos móviles/locales
+*.apk
+*.aab
+*.ipa
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+.env
+.env.*
+!.env.example
+
+# Archivos de referencia local excluidos del control de versiones
+zaragoza_doc/
+Viabilidad de Aparcao.html
+Viabilidad de Aparcao_files/
+
+# Node / pnpm / Expo / TypeScript
+node_modules/
+.pnpm-store/
+.expo/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+android/
+ios/
+npm-debug.log*
+pnpm-debug.log*
+
+# .NET
+bin/
+obj/
+.vs/
+*.user
+
+# SO / IDE
+.DS_Store
+Thumbs.db

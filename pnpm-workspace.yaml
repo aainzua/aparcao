@@ -1,0 +1,11 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+  - "packages/map-providers/*"
+  - "packages/parking-providers/*"
+
+overrides:
+  react-dom: "19.3.0"
+
+nodeLinker: hoisted
+autoInstallPeers: true

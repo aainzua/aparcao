@@ -1,0 +1,24 @@
+{
+  "expo": {
+    "name": "Aparcao",
+    "slug": "aparcao",
+    "scheme": "aparcao",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "bundleIdentifier": "es.aparcao.app",
+      "supportsTablet": false
+    },
+    "android": {
+      "package": "es.aparcao.app"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-dev-client"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}
