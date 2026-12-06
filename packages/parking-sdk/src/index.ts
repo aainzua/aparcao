@@ -1,7 +1,7 @@
 import { z } from 'zod';
+import { SDK_PACKAGE_NAME, SDK_VERSION } from './version';
 
-export const SDK_VERSION = '0.1.0';
-export const SDK_PACKAGE_NAME = '@aparcao/parking-sdk';
+export { SDK_PACKAGE_NAME, SDK_VERSION };
 
 export const sdkMetadataSchema = z.object({
   packageName: z.string().min(1),
@@ -24,3 +24,7 @@ export * from './ports/storage';
 export * from './ports/navigator-and-logger';
 export * from './registry/provider-registry';
 export * from './registry/provider-resolver';
+export * from './orchestrator/state-machine';
+export * from './orchestrator/hash';
+export * from './orchestrator/parking-orchestrator';
+export * from './orchestrator/parking-client';

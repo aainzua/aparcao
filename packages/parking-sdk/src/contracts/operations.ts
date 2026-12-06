@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  integrationModeSchema,
   isoDateTimeSchema,
   moneySchema,
   runtimeEnvironmentSchema,
@@ -45,6 +46,17 @@ export const parkingIntentSchema = z.discriminatedUnion('kind', [
 ]);
 export type ParkingIntent = z.infer<typeof parkingIntentSchema>;
 
+export const preparedProvenanceSchema = z.object({
+  environment: runtimeEnvironmentSchema,
+  providerId: z.string().min(1),
+  cityId: z.string().min(1),
+  bindingId: z.string().min(1).optional(),
+  providerMode: integrationModeSchema,
+  adapterVersion: z.string().min(1),
+  preparedAt: isoDateTimeSchema,
+});
+export type PreparedProvenance = z.infer<typeof preparedProvenanceSchema>;
+
 export const preparedOperationSchema = z.object({
   operationId: z.string().min(1),
   intent: parkingIntentSchema,
@@ -59,6 +71,7 @@ export const preparedOperationSchema = z.object({
     .optional(),
   availableTariffs: z.array(tariffOptionSchema).min(1).optional(),
   providerAuthorizationRef: z.string().min(1).optional(),
+  provenance: preparedProvenanceSchema.optional(),
 });
 export type PreparedOperation = z.infer<typeof preparedOperationSchema>;
 
@@ -116,6 +129,55 @@ export const receiptRequestSchema = z.object({
 });
 export type ReceiptRequest = z.infer<typeof receiptRequestSchema>;
 
+export const operationReconciliationContextSchema = z.object({
+  sessionId: z.string().min(1).optional(),
+  zoneRef: z.string().min(1).optional(),
+  tariffRef: z.string().min(1).optional(),
+  expectedAmount: moneySchema.optional(),
+  expectedRefund: moneySchema.optional(),
+  expectedDurationSeconds: z.number().int().positive().optional(),
+  expectedEndAt: isoDateTimeSchema.optional(),
+  previousConfirmedEndAt: isoDateTimeSchema.optional(),
+  previousProviderOperationRef: z.string().min(1).optional(),
+  sessionStartedAt: isoDateTimeSchema.optional(),
+  preparedOperationId: z.string().min(1).optional(),
+  preparedAt: isoDateTimeSchema.optional(),
+  preparedExpiresAt: isoDateTimeSchema.optional(),
+  confirmAttemptedAt: isoDateTimeSchema.optional(),
+  previousPaidMinorUnits: z.number().int().nonnegative().optional(),
+  providerAuthorizationRef: z.string().min(1).optional(),
+  providerMode: integrationModeSchema.optional(),
+  requiresManualReview: z.boolean().optional(),
+  safeToRetry: z.boolean().optional(),
+  previewOnly: z.boolean().optional(),
+  lastErrorCode: sdkErrorCodeSchema.optional(),
+  lastErrorMessage: z.string().min(1).optional(),
+  pendingAction: externalActionSchema.optional(),
+  pendingCommit: z
+    .object({
+      status: sessionStatusSchema,
+      paymentStatus: paymentStatusSchema,
+      session: parkingSessionSchema,
+      safeToRetry: z.boolean(),
+      requiresManualReview: z.boolean(),
+      resolution: z
+        .enum([
+          'reconciled_confirmed',
+          'reconciled_rejected',
+          'reconciled_not_executed',
+          'still_action_required',
+          'still_unknown',
+        ])
+        .optional(),
+      providerRef: z.string().min(1).optional(),
+      pendingAction: externalActionSchema.optional(),
+    })
+    .optional(),
+});
+export type OperationReconciliationContext = z.infer<
+  typeof operationReconciliationContextSchema
+>;
+
 export const operationRecordSchema = z.object({
   id: z.string().min(1),
   idempotencyKey: z.string().min(1),
@@ -128,6 +190,8 @@ export const operationRecordSchema = z.object({
   paymentStatus: paymentStatusSchema,
   correlationId: z.string().min(1),
   providerRef: z.string().min(1).optional(),
+  revision: z.number().int().nonnegative().optional(),
+  reconciliation: operationReconciliationContextSchema.optional(),
   createdAt: isoDateTimeSchema,
   updatedAt: isoDateTimeSchema,
 });

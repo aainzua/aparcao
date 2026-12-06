@@ -133,6 +133,9 @@ importers:
         specifier: workspace:*
         version: link:../parking-sdk
     devDependencies:
+      '@aparcao/provider-sandbox':
+        specifier: workspace:*
+        version: link:../parking-providers/sandbox
       '@types/react':
         specifier: ~19.3.0
         version: 19.3.3
