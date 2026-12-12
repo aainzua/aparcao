@@ -1464,6 +1464,7 @@ describe('@aparcao/parking-sdk orchestrator & state machine', () => {
       clock,
       environment: 'demo',
       bindings: [makeBinding()],
+      idGenerator: new SequentialIdGenerator('privacy-nonav'),
     });
     await expect(
       noNavClient.startRecharge({
@@ -1482,6 +1483,7 @@ describe('@aparcao/parking-sdk orchestrator & state machine', () => {
       externalNavigator,
       environment: 'demo',
       bindings: [makeBinding()],
+      idGenerator: new SequentialIdGenerator('privacy'),
     });
 
     // M3: correlationId malicioso con matrícula nunca aparece en logs

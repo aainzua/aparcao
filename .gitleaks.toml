@@ -1,0 +1,56 @@
+title = "Aparcao secret scanning configuration"
+minVersion = "v8.25.0"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aparcao-basic-auth-header"
+description = "Hardcoded HTTP Basic Authorization header with base64 credentials"
+regex = '''(?i)\bAuthorization['"]?\s*[:=,]\s*['"]?Basic\s+([A-Za-z0-9+/]{8,}={0,2})'''
+secretGroup = 1
+entropy = 2.5
+keywords = ["authorization", "basic"]
+
+[[rules]]
+id = "aparcao-postgres-connection-uri"
+description = "Hardcoded PostgreSQL connection URI with embedded password"
+regex = '''(?i)postgres(?:ql)?://[^:\s/'"]+:([^@\s/'"{}<>]{4,})@[^/\s'"]+'''
+secretGroup = 1
+keywords = ["postgres://", "postgresql://"]
+
+[[rules.allowlists]]
+description = "Ignore obvious placeholder passwords in PostgreSQL URIs"
+regexes = ['''(?i)^(?:password|pass|passwd|secret|changeme|placeholder|example|your[_-]?password|\*+|x+)$''']
+
+[[rules]]
+id = "aparcao-postgres-uri-password-param"
+description = "Hardcoded PostgreSQL connection URI with password query parameter"
+regex = '''(?i)postgres(?:ql)?://[^\s'"]*[?&]password=([^&\s'"{}<>]{4,})'''
+secretGroup = 1
+keywords = ["postgres://", "postgresql://"]
+
+[[rules.allowlists]]
+description = "Ignore obvious placeholder passwords in PostgreSQL URI query parameters"
+regexes = ['''(?i)^(?:password|pass|passwd|secret|changeme|placeholder|example|your[_-]?password|\*+|x+)$''']
+
+[[rules]]
+id = "aparcao-redsys-merchant-secret"
+description = "Hardcoded Redsys merchant signing secret key"
+regex = '''(?i)(?:redsys[_-]?(?:merchant[_-]?)?(?:secret|key|clave)|ds_merchant_key)['"]?\s*[:=]\s*['"]?([A-Za-z0-9+/=_-]{24,})['"]?'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["redsys", "ds_merchant_key"]
+
+[[rules.allowlists]]
+description = "Ignore complete harmless placeholder tokens for Redsys keys"
+regexes = ['''(?i)^(?:your[_-]?redsys[_-]?(?:merchant[_-]?)?(?:secret|key)(?:[_-]?placeholder(?:[_-]?value)?)?|replace[_-]?me(?:[_-]?with[_-]?redsys[_-]?(?:secret|key))?|placeholder[_-]?redsys[_-]?(?:secret|key)|example[_-]?redsys[_-]?(?:secret|key))$''']
+
+# Synthetic test idempotencyKey literal in orchestrator.test.ts:4706 (commit 02fe303)
+# trips Gitleaks generic-api-key entropy check; scope strictly to that rule, path, and literal.
+[[allowlists]]
+description = "Synthetic idempotencyKey literal in orchestrator.test.ts"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(?:^|/)packages/parking-sdk/tests/orchestrator\.test\.ts$''']
+regexes = ['''^idem-rev11-journal$''']

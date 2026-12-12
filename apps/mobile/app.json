@@ -8,7 +8,12 @@
     "userInterfaceStyle": "light",
     "ios": {
       "bundleIdentifier": "es.aparcao.app",
-      "supportsTablet": false
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": false
+        }
+      }
     },
     "android": {
       "package": "es.aparcao.app"
