@@ -719,7 +719,7 @@ Medir por proveedor, ciudad y entorno (`demo` / `dev-real` / `prod-real`) sin en
 - [x] **S1-07:** construir la pantalla demo Map-first + Bottom Sheet siguiendo [concepto.svg](./concepto.svg): zona (`ESRO`), matrícula (`Cambiar`), stepper `− 1 h 00 min +` con precio en vivo, saldo ficticio, CTA `Aparcar ahora`, transición a sesión activa (`Ampliar` / `Parar` con reembolso) y banner claro de simulación.
 - [x] **S1-08:** escribir pruebas de éxito, rechazo, saldo insuficiente y timeout posterior a ejecución (sin duplicar sesión).
 - [x] **S1-09:** configurar CI (lint, typecheck, unit tests y escaneo de secretos).
-- [ ] **S1-10:** README con arranque local, arquitectura y ejecución del SDK sin servidor.
+- [x] **S1-10:** README con arranque local, arquitectura y ejecución del SDK sin servidor.
 
 ```bash
 # Desde la raíz del repositorio
